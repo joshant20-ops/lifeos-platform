@@ -1,0 +1,349 @@
+#!/usr/bin/python3 -I
+"""Supervised Z-Wave JS UI updates for the Docker Pi. No daemon or HA credentials."""
+import argparse
+import ctypes
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.request import Request, urlopen
+
+NAME = "zwave-js-ui"
+REPO = "zwavejs/" + NAME
+STACK = Path("/opt/stacks") / NAME
+FILE = STACK / "docker-compose.yml"
+STORE = STACK.parent / "zwave/store"
+ROOT = STORE.parent / ".zwave-update"
+PENDING = ROOT / "pending"
+DEST = "/usr/src/app/store"
+DIGEST = r"sha256:[0-9a-f]{64}"
+VERSION = r"[0-9]+\.[0-9]+\.[0-9]+"
+stage = "initialisation"
+
+
+def check(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def docker(*args, timeout=120):
+    global stage
+    stage = "Docker " + " ".join(args[:2])
+    return subprocess.run(["/usr/bin/docker", "--host", "unix:///var/run/docker.sock", *args],
+                          cwd=STACK, env={"PATH": "/usr/bin:/bin"}, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          check=True, timeout=timeout).stdout.decode().strip()
+
+
+def compose(*args, file=FILE):
+    return docker("compose", "-f", str(file), *args)
+
+
+def model(file):
+    return json.loads(compose("config", "--format", "json", file=file))
+
+
+def inspect(kind, name):
+    return json.loads(docker(kind, "inspect", name))[0]
+
+
+def container():
+    c = inspect("container", NAME)
+    labels = c["Config"]["Labels"]
+    for key, expected in (("service", NAME), ("project.config_files", str(FILE)),
+                          ("project.working_dir", str(STACK))):
+        check(labels.get("com.docker.compose." + key) == expected, "Unexpected Compose ownership")
+    check([(m["Type"], m["Source"], m["Destination"], m["RW"]) for m in c["Mounts"]]
+          == [("bind", str(STORE), DEST, True)], "Unexpected store mount")
+    return c
+
+
+def version():
+    value = docker("exec", NAME, "node", "-p", "require('/usr/src/app/package.json').version", timeout=10)
+    check(re.fullmatch(VERSION, value), "Cannot verify Z-Wave JS UI version")
+    return value
+
+
+# Read installed package metadata locally. No radio or network requests.
+SCHEMA_JS = """
+const path = require('node:path');
+const load = require('node:module').createRequire('/usr/src/app/package.json');
+const base = path.dirname(load.resolve('@zwave-js/server'));
+const {minSchemaVersion, maxSchemaVersion} = load(path.join(base, 'const.js'));
+console.log(JSON.stringify([load('@zwave-js/server/package.json').version,
+                            minSchemaVersion, maxSchemaVersion]));
+"""
+
+
+def server(applying=False):
+    release, low, high = json.loads(docker("exec", NAME, "node", "-e", SCHEMA_JS, timeout=15))
+    check(re.fullmatch(VERSION, release) and type(low) is int and type(high) is int, "Invalid schema metadata")
+    print("Z-Wave JS Server", release, "| schema", low, "to", high)
+    if applying:
+        check(low <= 52 <= high, "Server does not support HA 2026.12.2 schema 52")
+
+
+def latest():
+    global stage
+    stage = "GitHub stable release lookup"
+    req = Request("https://api.github.com/repos/zwave-js/zwave-js-ui/releases/latest",
+                  headers={"User-Agent": "homelab-zwave-update"})
+    with urlopen(req, timeout=20) as response:
+        release = json.loads(response.read(1048576))
+    tag = release["tag_name"]
+    check(not release["draft"] and not release["prerelease"] and re.fullmatch("v"+VERSION, tag),
+          "Expected a stable release")
+    return tag[1:]
+
+
+def fingerprint(folder, *, metadata_only=False):
+    # Include hidden files and refuse backups dependent on external links.
+    digest = hashlib.sha256()
+    def visit(p):
+        info = p.lstat()
+        digest.update(repr((str(p.relative_to(folder)), info.st_mode, info.st_uid,
+                            info.st_gid, info.st_size if stat.S_ISREG(info.st_mode) else 0)).encode())
+        if stat.S_ISDIR(info.st_mode):
+            check(not p.is_mount(), "Nested mount in store")
+            for child in sorted(p.iterdir()):
+                visit(child)
+        elif stat.S_ISLNK(info.st_mode):
+            # cp -a preserves the rotating log alias. Never walk through it.
+            target = os.readlink(p)
+            check(p == folder/"logs/zwavejs_current.log" and info.st_nlink == 1
+                  and re.fullmatch(r"zwavejs_[0-9]{4}-[0-9]{2}-[0-9]{2}\.log", target),
+                  "Unsupported store symlink")
+            dest = p.parent / target
+            try:
+                target_info = dest.lstat()
+            except FileNotFoundError:
+                raise ValueError("Missing rotating log target") from None
+            check(stat.S_ISREG(target_info.st_mode) and target_info.st_nlink == 1,
+                  "Invalid rotating log target")
+            digest.update(hashlib.sha256(os.fsencode(target)).digest())
+        else:
+            check(stat.S_ISREG(info.st_mode), "Special file in store")
+            check(info.st_nlink == 1, "Hard link in store")
+            if metadata_only:
+                return
+            with p.open("rb") as f:
+                digest.update(hashlib.file_digest(f, "sha256").digest())
+    visit(folder)
+    return None if metadata_only else digest.hexdigest()
+
+
+def write(path, data, source=None):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        tmp = Path(out.name)
+        try:
+            out.write(data)
+            out.flush()
+            if source:
+                os.fchown(out.fileno(), source.st_uid, source.st_gid)
+                os.fchmod(out.fileno(), stat.S_IMODE(source.st_mode))
+            os.fsync(out.fileno())
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def repin(raw, old, new):
+    check(raw.count(old.encode()) == 1, "Expected a single literal pinned image")
+    return raw.replace(old.encode(), new.encode())
+
+
+def validate(raw, old, new, original):
+    candidate = repin(raw, old, new)
+    with tempfile.NamedTemporaryFile(dir=STACK, suffix=".yml") as tmp:
+        tmp.write(candidate)
+        tmp.flush()
+        expected = json.loads(json.dumps(original))
+        expected["services"][NAME]["image"] = new
+        check(model(Path(tmp.name)) == expected, "Unexpected Compose difference")
+    return candidate
+
+
+def stop():
+    compose("stop", "--timeout", "60", NAME)
+    check(not compose("ps", "--status", "running", "-q", NAME), "Z-Wave still running")
+    check(NAME not in docker("ps", "--format", "{{.Names}}").splitlines(), "Named container still running")
+
+
+def start(image_id, expected, devices, file=FILE):
+    compose("up", "-d", "--no-deps", "--no-build", "--pull", "never", "--force-recreate", NAME, file=file)
+    for _ in range(30):
+        c = container()
+        check(c["Image"] == image_id and c["HostConfig"]["Devices"] == devices, "Image or USB mismatch")
+        status = c["State"]
+        if status["Running"] and status.get("Health", {}).get("Status", "healthy") == "healthy":
+            try:
+                if version() == expected:
+                    print("Running Z-Wave JS UI", expected)
+                    return
+            except subprocess.CalledProcessError:
+                pass
+        time.sleep(2)
+    raise ValueError("Startup or version check failed")
+
+
+def record(tx, state):
+    write(PENDING, json.dumps(dict(state, directory=tx.name)).encode())
+
+
+def restore():
+    state = json.loads(PENDING.read_bytes())
+    check(re.fullmatch(r"run-[a-z0-9_]+", state["directory"]), "Invalid recovery location")
+    tx = ROOT / state["directory"]
+    check(state["phase"] != "restoring", "Rollback already attempted. Manual review required")
+    check(state["phase"] in ("saving", "updating"), "Unknown recovery state")
+    check(FILE.read_bytes() in ((tx/"original").read_bytes(), (tx/"candidate").read_bytes()),
+          "Compose changed externally. Manual review required")
+    check(inspect("image", state["tag"])["Id"] == state["old_id"], "Rollback image missing")
+    if state["phase"] == "updating":
+        check(fingerprint(tx/"store") == state["hash"], "Backup verification failed")
+    # Refuse to stop an unrelated replacement. A failed recreate can leave no container.
+    names = docker("ps", "-a", "--format", "{{.Names}}").splitlines()
+    if NAME in names:
+        check(container()["Image"] in (state["old_id"], state["new_id"]), "Unexpected live image")
+    record(tx, dict(state, phase="restoring"))
+    print("ALERT: restoring previous Z-Wave service. Backup:", tx)
+    if state["phase"] == "updating" and FILE.read_bytes() != (tx/"original").read_bytes():
+        stop()
+        # Retain the failed tree and keep the store path present throughout.
+        swap = ctypes.CDLL(None, use_errno=True).renameat2
+        if swap(-100, os.fsencode(STORE), -100, os.fsencode(tx/"store"), 2):
+            raise OSError("Store exchange failed")
+        check(fingerprint(STORE) == state["hash"], "Restored store mismatch")
+    write(FILE, (tx/"original").read_bytes(), FILE.stat())
+    if state["phase"] == "saving":
+        compose("start", NAME)
+        check(container()["Image"] == state["old_id"] and version() == state["version"], "Restart failed")
+    else:
+        start(state["old_id"], state["version"], state["devices"])
+    PENDING.unlink()
+    print("Previous UI restored. Verify controller and nodes locally. HA incompatibility may remain.")
+
+
+def update(apply):
+    global stage
+    raw = FILE.read_bytes()
+    cfg = model(FILE)
+    service = cfg["services"][NAME]
+    old = service["image"]
+    check(re.fullmatch(re.escape(REPO)+"@"+DIGEST, old) and "build" not in service, "Expected pinned image")
+    c = container()
+    check(c["State"]["Running"] and c["Config"]["Image"] == old
+          and c["Config"]["Labels"]["com.docker.compose.project"] == cfg["name"], "Live service drift")
+    old_id = c["Image"]
+    check(inspect("image", old)["Id"] == old_id, "Cannot recreate pinned rollback image locally")
+    check([(v.get("source"), v["target"]) for v in service.get("volumes", [])]
+          == [(str(STORE), DEST)], "Compose store mismatch")
+    check(service.get("container_name", NAME) == NAME, "Unexpected container name")
+    check(compose("ps", "-q", NAME) == c["Id"], "Unexpected Compose service instance")
+    stage = "store preflight"
+    fingerprint(STORE, metadata_only=True)
+    check((STORE/"settings.json").is_file(), "Missing persistent settings")
+    print("Store entry checks passed. Full backup verification requires stopped service.")
+    current = version()
+    server()
+    target = latest()
+    print("Installed", current, "| Stable", target)
+    print("https://github.com/zwave-js/zwave-js-ui/releases/tag/v"+target)
+    if tuple(map(int, target.split("."))) <= tuple(map(int, current.split("."))):
+        print("No newer stable release. No changes.")
+        return
+    if not apply:
+        print("Preview only. Review intervening releases, controller backup and downtime before apply.")
+        return
+    check(input("Reviewed changes, saved controller NVM backup and confirmed exclusive access? Type YES: ") == "YES",
+          "Cancelled before pull")
+    tag = REPO+":"+target
+    output = docker("pull", tag, timeout=900)
+    match = re.search(r"^Digest: ("+DIGEST+r")$", output, re.M)
+    check(match, "Missing registry digest")
+    new = REPO+"@"+match[1]
+    image = inspect("image", new)
+    check(new in image["RepoDigests"] and image["Id"] == inspect("image", tag)["Id"]
+          and image["Id"] != old_id and image["Architecture"] == "arm64" and image["Os"] == "linux",
+          "Candidate identity mismatch")
+    candidate = validate(raw, old, new, cfg)
+    size = int(subprocess.check_output(["/usr/bin/du", "-sb", "--", str(STORE)],
+                                       timeout=120).split()[0])
+    check(shutil.disk_usage(ROOT).free > size + 128 * 1024**2, "Insufficient store backup space")
+    print("New pin", new)
+    check(input("Interrupt Z-Wave only and apply? Type APPLY: ") == "APPLY", "Cancelled before stop")
+    check(container()["Id"] == c["Id"] and FILE.read_bytes() == raw and model(FILE) == cfg, "Baseline changed")
+    tx = Path(tempfile.mkdtemp(prefix="run-", dir=ROOT))
+    print("Local recovery files:", tx)
+    check(os.stat(STORE).st_dev == os.stat(tx).st_dev, "Store and backup must share a filesystem")
+    rollback = "zwave-js-ui-rollback:"+tx.name
+    docker("image", "tag", old_id, rollback)
+    check(inspect("image", rollback)["Id"] == old_id, "Could not retain image")
+    write(tx/"original", raw)
+    write(tx/"candidate", candidate)
+    state = dict(phase="saving", old_id=old_id, new_id=image["Id"], version=current,
+                 devices=c["HostConfig"]["Devices"], tag=rollback)
+    record(tx, state)
+    try:
+        stop()
+        stage = "stopped store backup"
+        checksum = fingerprint(STORE)
+        subprocess.run(["/usr/bin/cp", "-a", "--", str(STORE), str(tx/"store")], check=True, timeout=600)
+        check(checksum == fingerprint(tx/"store") == fingerprint(STORE), "Inconsistent store backup")
+        check(FILE.read_bytes() == raw and not container()["State"]["Running"], "Baseline changed during backup")
+        record(tx, dict(state, phase="updating", hash=checksum))
+        write(FILE, candidate, FILE.stat())
+        start(image["Id"], target, state["devices"])
+        server(applying=True)
+        print("Check controller ready, original nodes present, HA Z-Wave loaded and a fresh device reading.")
+        check(input("Type KEEP only if all passed, otherwise press Enter to roll back: ") == "KEEP",
+              "Integration check failed")
+        check(container()["Image"] == image["Id"] and version() == target and FILE.read_bytes() == candidate,
+              "Final check failed")
+        PENDING.unlink()
+    except (Exception, KeyboardInterrupt):
+        failure_stage = stage
+        print("ALERT: update not accepted at", stage, "Attempting one rollback.", file=sys.stderr)
+        restore()
+        stage = failure_stage
+        raise
+    print("Accepted after operator checks. Keep the backup private.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["preview","apply","recover"], nargs="?", default="preview")
+    action = parser.parse_args().action
+    check(os.geteuid() == 0 and sys.stdin.isatty(), "Use sudo in an interactive terminal")
+    os.umask(0o077)
+    for p in (FILE, STORE, ROOT):
+        check(p.resolve() == p, "Unexpected linked path")
+    ROOT.mkdir(exist_ok=True, mode=0o700)
+    check(ROOT.stat().st_uid == 0 and not ROOT.stat().st_mode & 0o077, "Unsafe backup location")
+    with (ROOT/"lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if action == "recover":
+            check(PENDING.exists(), "No pending transaction")
+            if input("Restore prior Z-Wave service? Type RESTORE: ") == "RESTORE":
+                restore()
+        else:
+            check(not PENDING.exists(), "Pending transaction. Review before using recover")
+            update(action == "apply")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (Exception, KeyboardInterrupt) as exc:
+        print("STOP:", str(exc) if isinstance(exc, ValueError) else stage, file=sys.stderr)
+        if PENDING.exists():
+            print("ALERT: unresolved transaction. Preserve", ROOT, "and do not repeat apply.", file=sys.stderr)
+        sys.exit(1)

@@ -287,3 +287,4 @@ usr/local/sbin/lifeos-transaction-controller
 usr/local/sbin/octopus-powerdown-watch
 usr/local/sbin/octopus-powerdown-watch-decision
 usr/local/sbin/pi_sd_image_backup.sh
+usr/local/sbin/zwave-update

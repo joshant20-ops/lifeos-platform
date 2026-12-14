@@ -45,7 +45,7 @@
 - `qbittorrent` — `lscr.io/linuxserver/qbittorrent:latest`
 - `uptime-kuma` — `3d632903e6af`
 - `vaultwarden` — `efb3cde96201`
-- `zwave-js-ui` — `86f418050ce6`
+- `zwave-js-ui` — `c57c3d822a23`
 
 ## Key Source Locations
 
