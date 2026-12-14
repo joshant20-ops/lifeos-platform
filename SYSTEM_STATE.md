@@ -25,7 +25,7 @@
 
 - `actual-budget` — `actualbudget/actual-server:latest-alpine`
 - `adguardhome` — `aba9e3bf0613`
-- `homeassistant` — `372d991e5888`
+- `homeassistant` — `ghcr.io/home-assistant/home-assistant:2026.12.2`
 - `homelab-monitoring-node-exporter-1` — `1b4e4438faca`
 - `homelab-monitoring-prometheus-1` — `5ce7540c3c00`
 - `lifeos-agent-canvas` — `ghcr.io/openhands/agent-canvas:1.23.0`
