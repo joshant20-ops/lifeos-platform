@@ -90,5 +90,5 @@
 - Personal Privacy Guardian profiles/data
 
 ## Snapshot Coverage
-- Managed files: 296
+- Managed files: 297
 
