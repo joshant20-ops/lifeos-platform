@@ -13,6 +13,14 @@
 
   pre_tasks:
 
+    - name: Keep broad adoption read-only
+      ansible.builtin.assert:
+        that:
+          - ansible_check_mode
+        fail_msg: >-
+          Broad adoption is check-only. Use an independently reviewed
+          service-specific deployment path for mutations.
+
     - name: Require Pi ARM64 Debian 13
       ansible.builtin.assert:
         that:
