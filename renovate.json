@@ -4,7 +4,19 @@
     "config:recommended"
   ],
   "timezone": "Europe/London",
-  "dependencyDashboard": true,
+  "dependencyDashboard": {
+    "enabled": true
+  },
+  "enabledManagers": [
+    "docker-compose"
+  ],
+  "includePaths": [
+    "ansible/desired/compose/uptime-kuma/docker-compose.yml"
+  ],
+  "pinDigests": true,
+  "automerge": false,
+  "prConcurrentLimit": 1,
+  "branchConcurrentLimit": 1,
   "labels": [
     "dependencies"
   ],
@@ -13,22 +25,17 @@
   ],
   "packageRules": [
     {
-      "description": "Never automatically merge major updates",
-      "matchUpdateTypes": [
-        "major"
+      "description": "Uptime Kuma proposals require owner dashboard approval and never automerge",
+      "matchManagers": [
+        "docker-compose"
       ],
-      "automerge": false
-    },
-    {
-      "description": "Group Docker minor and patch updates",
-      "matchDatasources": [
-        "docker"
+      "matchFileNames": [
+        "ansible/desired/compose/uptime-kuma/docker-compose.yml"
       ],
-      "matchUpdateTypes": [
-        "minor",
-        "patch"
+      "matchPackageNames": [
+        "louislam/uptime-kuma"
       ],
-      "groupName": "docker minor and patch updates",
+      "dependencyDashboardApproval": true,
       "automerge": false
     }
   ]
