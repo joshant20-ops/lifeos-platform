@@ -4,7 +4,9 @@
     "config:recommended"
   ],
   "timezone": "Europe/London",
-  "dependencyDashboard": true,
+  "dependencyDashboard": {
+    "enabled": true
+  },
   "enabledManagers": [
     "docker-compose"
   ],
