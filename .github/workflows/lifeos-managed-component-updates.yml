@@ -1,5 +1,5 @@
 name: LifeOS Managed Component Updates
-# Production execution is local administrator-owned. Never run it on a public self-hosted runner.
+# Production execution is local administrator-owned; GitHub runs tests only.
 on:
   workflow_dispatch:
   push:
@@ -9,6 +9,8 @@ on:
       - 'scripts/lifeos-managed-update-*.sh'
       - 'engineer/managed_updates.*'
       - 'tests/test_managed_updates.py'
+      - 'tests/test_managed_predbat_lifecycle.py'
+      - 'systemd/lifeos-managed-component-updates.*'
       - '.github/workflows/lifeos-managed-component-updates.yml'
 permissions:
   contents: read
@@ -18,4 +20,5 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - run: python3 -m unittest discover -s tests -p test_managed_updates.py -v
+      - run: python3 -m pip install pytest
+      - run: python3 -m pytest -q tests/test_managed_updates.py tests/test_managed_predbat_lifecycle.py

@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily LifeOS managed Predbat version check
+
+[Timer]
+OnCalendar=*-*-* 04:17:00 UTC
+Persistent=true
+Unit=lifeos-managed-component-updates.service
+
+[Install]
+WantedBy=timers.target

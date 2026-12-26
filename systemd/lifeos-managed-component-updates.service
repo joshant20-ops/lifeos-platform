@@ -1,0 +1,13 @@
+[Unit]
+Description=LifeOS managed Predbat update lifecycle
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/lifeos-managed-update/lifeos-managed-update-runner.py --target predbat --mode auto
+TimeoutStartSec=90min
+NoNewPrivileges=yes
+PrivateTmp=yes

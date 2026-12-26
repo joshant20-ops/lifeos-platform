@@ -1,20 +1,54 @@
 {
   "schema_version": 1,
-  "mode": "managed",
+  "mode": "shadow",
   "targets": {
     "predbat": {
       "enabled": true,
       "coalesce_hours": 24,
       "auto_update": true,
       "source": "github-release",
-      "risk_terms": ["breaking", "migration", "entity", "control", "enphase", "battery", "tariff", "saving session"]
+      "risk_terms": [
+        "breaking",
+        "migration",
+        "entity",
+        "control",
+        "enphase",
+        "battery",
+        "tariff",
+        "saving session",
+        "database",
+        "schema",
+        "export",
+        "inverter",
+        "remove",
+        "deprecated",
+        "security"
+      ],
+      "reviewed_local_patches": {
+        "v10.0.3": {
+          "enphase.py": "5f8c4a835f8a0864eac597b4d3521d6ba98fa4a1b8861545a37da5b6dc883a18"
+        }
+      },
+      "reviewed_transitions": {
+        "v10.0.3:v10.1.0": {
+          "commit": "bd51d3fa79b88433db2ba8f7310d18970eaadcdf",
+          "enphase_blob": "2d5e564b74b690ea42ccc4d3e6f24f28496dfa26"
+        }
+      }
     },
     "home-assistant-core": {
       "enabled": true,
       "coalesce_hours": 24,
       "auto_update": false,
       "source": "github-release",
-      "risk_terms": ["breaking", "migration", "database", "schema", "authentication", "networking"]
+      "risk_terms": [
+        "breaking",
+        "migration",
+        "database",
+        "schema",
+        "authentication",
+        "networking"
+      ]
     }
   }
 }
