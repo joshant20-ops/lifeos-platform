@@ -36,11 +36,33 @@
         cmd: systemctl is-active docker
       changed_when: false
 
-    - name: Check Git timers
+    - name: Check retained sync and recovery timers
       ansible.builtin.command:
         cmd: systemctl is-enabled {{ item }}
       changed_when: false
       loop:
-        - lifeos-github-sync.timer
         - lifeos-github-sync-30min.timer
         - lifeos-restic-backup.timer
+      check_mode: false
+
+    - name: Require the half-hourly sync timer to be running
+      ansible.builtin.command:
+        cmd: systemctl is-active lifeos-github-sync-30min.timer
+      changed_when: false
+      check_mode: false
+
+    - name: Inspect redundant nightly schedule
+      ansible.builtin.command:
+        cmd: systemctl show lifeos-github-sync.timer -p LoadState -p ActiveState -p UnitFileState
+      register: nightly_sync
+      changed_when: false
+      check_mode: false
+
+    - name: Require redundant nightly schedule to stay inactive
+      ansible.builtin.assert:
+        that:
+          - "'ActiveState=inactive' in nightly_sync.stdout_lines"
+          - >-
+            'UnitFileState=disabled' in nightly_sync.stdout_lines or
+            'UnitFileState=masked' in nightly_sync.stdout_lines or
+            'LoadState=not-found' in nightly_sync.stdout_lines
