@@ -3,7 +3,7 @@ name: LifeOS Managed Component Updates
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, codex/pi5-core-auto-compat]
     paths:
       - 'scripts/lifeos-managed-update-*.py'
       - 'scripts/lifeos-managed-update-*.sh'
