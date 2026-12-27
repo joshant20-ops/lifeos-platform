@@ -1,73 +1,39 @@
-# Unified LifeOS Roadmap
+# Unified LifeOS / Homelab roadmap
 
-**Active programme authority — reconciled 16 November 2026.**
+Reconciled 27 December 2026. Sole programme priority document upon adoption. Issue #24 is the execution index, not a competing roadmap. Existing PI, ENG, OTS, M and historical issue identifiers are traceability labels, not additional programme stages. Preserve previous roadmap in Git history and acceptance evidence in existing issues.
 
-This file sets programme priorities. Issue #24 is the execution index; individual issues retain acceptance evidence. Former stage/wave/P/M plans are historical, not independent instructions to start work. Current runtime evidence and explicit owner decisions outrank stale plans.
+## Execution queue
 
-## Direction
+| Priority | Outcome | Existing tracking | Status / next acceptance |
+|---|---|---|---|
+| 1 | Secure bounded engineering execution | homelab-control #6 ENG-02/04, #3 OTS-04 | Manual bounded path proven; remote production path incomplete. Isolate runner privilege; use existing fixed broker and reviewed operations; prove noncritical end-to-end deployment. No unrestricted public runner sudo. |
+| 2 | Reliable component updates | PI09, ENG-03, homelab-control #6 | HA Core 2026.12.2 detects 2026.12.3; exact installer accepted Dec27, timer enabled 05:45 UTC; first unattended patch pending. Predbat v10.0.3 detects v10.1.0, observation only; reviewed native transition and recovery/runtime acceptance required. Do not change energy strategy or bypass WATCH. |
+| 3 | Storage and backup reliability | PI03/04/08, OTS-06, #2072/#2074, Paperless M14 | Restic lock retry/cache and targeted restore accepted Dec27; verify scheduled cycle and current artifact coverage. Forecast collector disk workload diagnosed; isolated query benchmark and regression before live change. NAS reserve critical at last observation. SSD migration hardware dependent. |
+| 4 | Startup and automation reliability | PI05/06/07, OTS-03, #1760 historical | Repair demonstrated dependency/retry defects; verify scheduled recovery, native Kuma alerts, Canvas resource impact before restart. Preserve AdGuard, DNS, WAN, HA, Predbat and recovery. |
+| 5 | Standalone Paperless production acceptance | #2122/#652, M01–M14, OTS-05 | Highest product delivery priority after immediate reliability prerequisites. M02/M03 current assigned gates; continue independent recovery, intake, search, classification and knowledge acceptance. Preserve IQ suggestion-only and local processing. |
+| 6 | Projects & Assistant | PI10, #1498 | Finish source-backed obligations, grouping, timelines, closure, native Paperless integration and phone acceptance. No second task database. |
+| 7 | Finance | #17 | Owner resumed in existing unified roadmap; independent development permitted, not current critical path. Reconcile prototype/runtime before delivery; authoritative ledger, budgets, goals, forecasting, privacy. |
+| 8 | Home | HA estate audit, #1583 historical | Evidence-driven configuration/automation and dashboard repair; preserve accepted House Status and doorbell. No speculative dashboard expansion. |
+| 9 | Energy intelligence | PI11, #1071 | Deferred control/strategy changes per latest owner scope. Later native-input audit, economic shadow comparison, opportunity alerts; Predbat remains optimiser. |
+| 10 | Ask LifeOS and proactive intelligence | #1498 and accepted specialist sources | Source-backed queries, confidence, useful attention and deduplication; no universal datastore. |
+| 11 | Adaptive learning and broader autonomy | #1772/#935/#418 | Demand-led only; no automatic OpenHands revival, new framework, model or hardware expansion. Existing fixture acceptance remains NOT PASS. |
 
-Deliver useful household capabilities with minimal maintenance. Organise the programme around **user-facing products and outcomes**, while specialist applications retain their own authority.
+Priority 1–4 may progress independently in isolated lanes; serialize shared production mutations. Do not wait for a scheduled acceptance when another useful task is available. Native-first maintenance (Renovate OTS-02, Kuma OTS-03, Ansible OTS-04, Paperless OTS-05, Restic OTS-06) belongs to the owning outcome above, not a separate roadmap. Renovate proposal-only and scoped; no automatic merge. OTS-01 hosted CI baseline accepted.
 
-### Product map
+## Completed baseline — do not reopen without regression
+Foundation 12/12; capability stages 1–3; PI01 critical service recovery and PI02 storage diagnosis; #1760 selected storage recovery; #1995 SMART reporting; #1583 House Status/doorbell; #1588 wake-aware endpoint baseline; ENG-01 audit; ENG-02 bounded manual deployment proof; HA Core/Z-Wave prior acceptance and ENPHASE-DRIFT-01. Historical proof is not current whole-estate health. HDD is not SSD. No repeat old cutover or recovery rehearsals solely for activity.
 
-- **Core / Reliability** — storage, recovery, monitoring, networking and security.
-- **Projects & Assistant** — Projects, Attention, email, documents, calendar and Ask LifeOS.
-- **Finance** — accounts, transactions, budgets, goals, forecasting and recommendations.
-- **Home** — Home Assistant, devices, security and household automation.
-- **Energy** — Predbat, Enphase, tariffs, EV integration and economic optimisation.
-- **Media** — audiobook/download/library capabilities where selected.
-- **Engineering / Platform** — Codex-assisted development, local runtime AI, OpenHands and later adaptive learning.
+## Blockers and acceptance
+- Remote execution: existing restricted route incomplete; no broad sudo/public runner bypass. Consolidate one reviewed local setup if needed.
+- Predbat: first native transition, specialist sanity WATCH and actual recovery/plan acceptance; no fabricated PASS. HA first scheduled attempt 28 Dec 05:45 GMT.
+- Backup: current Paperless artifact coverage and scheduled cycle not yet accepted; historical off-device recovery evidence retained.
+- Hardware: SSD migration needs physical hardware; Tower hardware/WOL/VM expansion deferred.
+- Credentials: existing GitHub CLI authentication reused; no new token requested. Alert destination and scoped Renovate app authorization only if needed.
+- No active background engineering job asserted; production timers remain in place.
 
-LifeOS is the **coordination, correlation, intelligence and attention layer**, not a replacement for specialist applications. Home Assistant owns household devices/presentation; Predbat optimisation; Enphase hardware integration; Octopus tariffs; Paperless documents; email/calendar providers their source records; the Finance application its financial ledger; OpenHands engineering execution where accepted. GitHub owns canonical source. The Pi control boundary owns privacy, credentials, bounded privilege, deployment, independent verification and evidence.
+Completion requires actual consumed-runtime evidence, regression, recovery and durable record. Protect local private data, Tier0 networking, energy control, backups and independent rollback. Keep specialist authority and prefer native/OTS functionality over bespoke code. No duplicate schedulers, task stores or control engines. Existing mission brief remains stable doctrine; its historical execution instructions are superseded.
 
-### Shared LifeOS concepts
-
-Use a small shared organisational model without creating a universal datastore:
-
-- **Project** — finite outcome with a lifecycle, e.g. buy/collect a vehicle or complete a trip.
-- **Area** — ongoing responsibility, e.g. House, Cars, Homelab or Energy.
-- **Routine** — recurring obligation, e.g. MOT, insurance renewal or boiler service.
-- **Reference** — useful evidence/information with no current obligation.
-- **Attention** — common derived output across specialist systems: `ACTION / WAITING / WATCH / INFORMATION / COMPLETE`.
-
-A Project is the user-facing representation of a persistent LifeOS matter. Existing authorities keep their records; LifeOS derives relationships between them. A project may therefore correlate EmailOps evidence, Paperless documents, Finance records, Home Assistant state, calendar events and other authoritative sources without copying their authority.
-
-Use **outcome-first organisation throughout Projects & Attention**, including small and single-source matters. A retailer, lender, payment provider and courier can contribute to one outcome; sender/company is not the organising boundary. Expose a source-backed consolidated timeline wherever accepted evidence allows it. Unconfirmed outcomes and uncertain links remain explicit; do not fabricate goals, historical events or completion to fill gaps. This does not require new Areas/Routines/Reference infrastructure during #1498.
-
-Automatic grouping improvements should reuse accepted reply ancestry and explicit split-parcel/order evidence, with whole-component case/order conflict checks and relationship provenance. Conversation grouping remains a candidate outcome; it does not prove completion. Verify actual consumed group counts and corpus quality, not only synthetic replay or successful deployment.
-
-Reconcile obligation state through one shared source-backed policy across outcomes. Preserve the specific action/issuer/reference scope of each accepted observation, so a later fact can resolve that obligation without closing other steps in the same project. Reuse the existing PA publisher and owner overlay; unresolved evidence remains explicit. Tesla, retailer/courier, household and other cases are acceptance examples, not separate hard-coded programmes.
-
-Every Project should have a clear outcome and close when that outcome is reached. Permanent responsibilities belong under Areas rather than becoming never-ending projects.
-
-### AI boundary
-
-Use cloud development intelligence such as Codex to design, implement, test and debug where authorised, but keep private production LifeOS data local. Production classification, correlation, summarisation and answering remain local-first. Build provider boundaries and accepted test corpora so stronger local AI can replace or improve runtime reasoning without redesigning the product.
-
-Prefer installed functionality, native configuration/integrations, mature open-source software, then thin glue. Add bespoke components only for a demonstrated gap. No general backend, duplicate task database, notification framework or AI-agent layer for hypothetical consumers.
-
-## Verified checkpoint
-
-| Outcome | Evidence and limits |
-|---|---|
-| House Status / Doorbell | #1583 accepted Live v35 on 19 Oct; no longer DEV-only. |
-| Wake-aware AI endpoint | #1588 complete; Tower lifecycle remains controller-owned. |
-| Storage recovery | #1760 complete for selected service set after actual reboot, native application checks and write/readback checks. Fifteen running services, seven legacy services retained stopped. Original SD and recovery copies preserved. |
-| Storage reliability, 12 November 2026 GMT | #2072 and #2074 remain open. Mosquitto reopened its live log after rotation. The authorised HDD cleanup released 11,132,416,000 allocated bytes. The Pi then completed all 42 local metadata review batches and reverified the 11,132,338,594-byte encrypted NAS archive. AdGuard configuration recovery and encrypted archive readback passed. The backup pilot restored seven files in isolation, and the Pi profiled 69,063 backup groups with zero deletion eligibility. The daily snapshot now publishes disk and inode reserves, with fresh Pi readback at 10:18 GMT. Allocation coverage remains blocked by mount-root permissions. Current Tier 0 recovery access, MQTT caller attribution and wider lifecycle acceptance remain open. |
-| Matter server | Original container and HA integration restored; this does not establish curtain device-level acceptance. |
-| Monitoring | Eleven Uptime Kuma monitors accepted, including persisted failure/recovery history. Notifications unconfigured; Predbat's private loopback UI excluded. |
-| SMART | #1995 complete: explicit SAT fixes mistaken NVMe autodetection; health reporting passed with zero reallocated/pending/uncorrectable sectors. |
-| Personal Assistant | #1498 read-only EmailOps sample and authenticated previews pass; overall capability remains unfinished. |
-| Engineering MVP | #935 remains NOT PASS; unchanged fixture/model/hardware boundary applies. |
-| Energy | #1071 native-input audit, economic comparison and shadow evaluation remain outstanding. |
-
-Storage terminology correction: the external drive is a WD1600BEVT SATA **HDD**, not an SSD. Historical paths/checkpoint labels may say SSD. Data remains distributed across external HDD, SD and NAS; no claim that all databases moved. Recovery copies are on-device, not proof of an off-device restore. SMART reporting is not a surface scan or future-failure guarantee.
-
-Evidence: [storage acceptance](https://github.com/joshant20-ops/lifeos-platform/actions/runs/40425357225), [monitoring acceptance](https://github.com/joshant20-ops/lifeos-platform/actions/runs/40427278190), [SMART repair](https://github.com/joshant20-ops/lifeos-platform/actions/runs/40591258267), [latest audit](https://github.com/joshant20-ops/lifeos-platform/actions/runs/40386695471), [PA served review](https://github.com/joshant20-ops/lifeos-platform/actions/runs/39991994962).
-
-The November storage evidence is recorded in the [Pi inventory run](https://github.com/joshant20-ops/lifeos-platform/actions/runs/43193896401), [authorised MQTT release](https://github.com/joshant20-ops/lifeos-platform/actions/runs/43060646029), [full local archive review](https://github.com/joshant20-ops/lifeos-platform/actions/runs/43194508746) and [snapshot deployment](https://github.com/joshant20-ops/lifeos-platform/actions/runs/43199132248).
-
-## Active standalone Paperless delivery — master milestones (16 November 2026)
+## Retained Paperless acceptance detail
 
 This is the sole active detailed Paperless checklist within the programme roadmap; M identifiers are tracking identifiers, not separate projects. #2122 owns processing/intelligence acceptance, #652 owns historical backlog evidence, #2072/#2074 own shared storage reliability. Supersedes earlier chat checklists; preserve historical issues and evidence. The later owner-selected intake work supersedes the earlier intake deferral, but not quality/security acceptance. #2123 engineering recovery is a separate deferred lane unless a demonstrated Paperless dependency blocks delivery; do not require OpenHands acceptance to use independently proven local inference.
 
@@ -154,55 +120,13 @@ Owner-directed implementation policy following the viability audit:
 - [ ] M13: evaluate native IQ Memories/Discovery first; persistent source-linked facts, confidence, conflicts/supersession, expiry, deduplication, review/correction, incremental updates and restart proof; retire legacy only after equivalent outcome accepted.
 - [ ] M14: NAS/manual intake and export freshness, mobile usability, archive/original integrity, backup/isolated off-device restore, capacity safeguards, converter isolation positive/negative tests, monitoring/alerts, restart/recovery and end-to-end standalone acceptance; canonical runtime/config and controlled boot persistence; safe synthetic cleanup; operational documentation and acceptance evidence.
 
-Execution: M08 → M10 → M06 → M02 → M03 → M11 → M12 → M13 → M09 → M14; prioritize actual safety incidents and prerequisites, allow already-running safe background processing. AdGuard Tier 0 and Predbat untouched; no uncontrolled reboot, prune or destructive changes. Local-only private processing, native/OTS first, sole owner per capability, detached long jobs, serialized production changes. GitHub code/aggregate evidence only. Production completion requires consumed runtime, relevant regression/failure tests, rollback, durable config and evidence, retirement where applicable.
+Historical execution order (current priority and assigned gates above take precedence): M08 → M10 → M06 → M02 → M03 → M11 → M12 → M13 → M09 → M14; prioritize actual safety incidents and prerequisites, allow already-running safe background processing. AdGuard Tier 0 and Predbat untouched; no uncontrolled reboot, prune or destructive changes. Local-only private processing, native/OTS first, sole owner per capability, detached long jobs, serialized production changes. GitHub code/aggregate evidence only. Production completion requires consumed runtime, relevant regression/failure tests, rollback, durable config and evidence, retirement where applicable.
 
 Historical deployment tickets and ledger entries remain evidence/demand-led until individually proven obsolete or duplicate. Wider active/deferred portfolio remains below; standalone Paperless is the selected delivery focus, not a new parallel roadmap.
 
-## Current focus — Now / Next / Later
 
-### NOW
-
-**Owner-selected priority — 14 November 2026: standalone Paperless optimisation.** Temporarily deprioritise broader LifeOS integration. Preserve existing integrations, but require no new LifeOS runtime dependency. Native Paperless capabilities first; private document processing stays local. The fresh read-only [runtime audit](https://github.com/joshant20-ops/lifeos-platform/actions/runs/43629088828) verified three healthy containers, consistent NAS mounts, authenticated document listing and media retrieval. [15 November native audit](https://github.com/joshant20-ops/lifeos-platform/actions/runs/43726512687) verified running 3.1.2 and 942 documents, with 922 missing type, 857 untagged and no additions in 30 days. One enabled mail rule had zero recorded processed messages. Native task history, NAS intake and export freshness need further evidence. Backlog quality, isolated restoration, AI, mobile usability and automatic maintenance remain open. Historical P0–P10 acceptance remains historical; it does not establish this expanded standalone scope. #652 retains backlog acceptance. Storage protection and AdGuard remain mandatory constraints.
-
-1. **Projects & Assistant — #1498.** Finish the existing PA/matter capability as a Projects + Attention experience. Keep the sole reconciler/task projection authoritative during #1498. Add derived project grouping/timeline/status rather than a second task manager/database. Complete representative classification quality, real multi-message/multi-thread grouping, lifecycle/completion, user overrides and phone/user acceptance. Initial project states: `ACTION / WAITING / WATCH / INFORMATION / COMPLETE`.
-2. **Finance — #17, resumed by owner.** Finance is active again. Continue the self-hosted finance product already under development: authoritative accounting model, transactions, budgets with carry-forward, goals, forecasting and recommendations. Keep financial data local; distinguish calculated facts from suggestions; integrate with LifeOS Attention later rather than requiring the user to constantly inspect a finance dashboard.
-3. **Runtime simplification / reliability cleanup.** Finish already-selected retirement/cleanup work only where it removes a proven duplicate/stale runtime dependency. Preserve rollback/data and require live acceptance; do not let historical cleanup displace user-facing delivery.
-
-### NEXT
-
-4. **Ask LifeOS / Proactive Intelligence.** Query Projects, Attention and accepted specialist sources with provenance/confidence. Target questions include: “what needs me?”, “what am I waiting for?”, “what changed?”, “what is due soon?”, “what evidence do I have for X?” and project-specific status questions. Reuse accepted authorities/read adapters; no universal datastore first.
-5. **Energy — #1071.** Audit deployed native inputs and authority boundaries, quantify historical/replay economics and prove any proposed native-setting improvement before changing live control. Predbat remains optimiser; no duplicate controller.
-
-### LATER / EVIDENCE-DRIVEN
-
-6. **Adaptive capability learning — #1772.** Address demonstrated workload failures with existing tools/configuration first. Model/hardware expansion requires accepted evidence and its existing approval boundary.
-7. **Broader engineering autonomy.** Engineering MVP #935 remains a separate R&D acceptance lane and is NOT PASS at Level 2. It does not block Projects, Finance, Ask LifeOS or Energy. Do not advance Levels 3/4 merely because infrastructure exists.
-
-Serialize production changes when work touches shared components. Independent discovery/development may run in isolated lanes.
-
-## Reliability and maintenance backlog
-
-- Repair the two invalid OpenHands workflow definitions; scoped LifeOS CI success does not mean all workflows are green.
-- Monitoring notification delivery remains unconfigured and needs a selected delivery destination before activation.
-- Off-device restore assurance remains outstanding; do not delete recovery copies or repeat storage cutover/finalization as routine cleanup.
-- Treat #883/#1137/#1024 and historical ledger cleanup as demand-led maintenance: act when they block a capability, remove meaningful burden or fix a demonstrated defect. Preserve evidence and prove dependencies before retiring code/services.
-- Z97 retirement, broader autonomy, hardware expansion, new dashboards and curtain device acceptance remain deferred unless explicitly selected and their gates pass.
-
-## Finance — active again
-
-The 27 October 2026 deferral is historical. The owner subsequently resumed Finance and active development has started. #17 is therefore part of the current programme again.
-
-Current product direction is a secure self-hosted finance application with separate real-account and virtual-category accounting, immutable dated events, continuous category carry-forward, configurable budgets, multiple goals, forecasting and recommendations. Existing prototype/accounting work must be treated as implementation progress, not production acceptance until its current repository/runtime evidence is reconciled.
-
-Finance remains a specialist authority. LifeOS should consume useful derived finance Attention — for example a goal projected to miss its target or a material budget exception — rather than duplicate the ledger.
-
-## Programme outcome and measurement
-
-Measure success by **administration and attention removed from the owner**, not by code volume or number of services. Useful future measures include obligations identified, items safely treated as waiting/information, false alerts, missed obligations, decisions requested, automated handling and estimated administration avoided.
-
-## Completion and safety
-
-CI/merge/deployment alone is not completion. Require actual consumed-runtime acceptance, relevant regression checks, preserved recovery/rollback and durable evidence. Prefer read-only/shadow proofs first. Preserve private data locally. Do not reboot, remove recovery data, alter energy control, change approved AI models/hardware or introduce a new authority merely to make an acceptance gate pass.
-
-Success is useful behaviour delivered per component maintained, with less household administration and attention.
-
+## Evidence references
+- [Previous unified roadmap](https://github.com/joshant20-ops/lifeos-platform/blob/ae35c19e66acf477e97c3d763cd375ba3067f295/docs/UNIFIED_ROADMAP.md)
+- [Engineering and updater evidence](https://github.com/joshant20-ops/homelab-control/issues/6#issuecomment-8117549667)
+- [OTS and reliability evidence](https://github.com/joshant20-ops/homelab-control/issues/3)
+- [Portfolio index](https://github.com/joshant20-ops/lifeos-platform/issues/24)
