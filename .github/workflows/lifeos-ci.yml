@@ -164,7 +164,7 @@ jobs:
 
       - name: Validate P6-P10 functional contracts
         run: |
-          python3 -m pytest -q tests/test_pip_p6_p10_functional.py
+          python3 -m pytest -q tests/test_pip_p6_p10_functional.py tests/test_pip_document_relationships.py
 
       - name: Validate automation file contracts
         run: |

@@ -65,16 +65,24 @@ def main():
  if not 1<=args.limit<=20: raise SystemExit("invalid_limit")
  from governor.ai_broker import generate
  backlog=state.connect(args.backlog_db);relationship_db=core.connect(args.relationship_db)
- pairs=candidates(read_records(backlog),args.limit);reviewed=linked=rejected=invalid=0
+ pairs=candidates(read_records(backlog),args.limit);reviewed=linked=rejected=invalid=write_errors=0
  for left_id,left,right_id,right,shared in pairs:
   try:
-   proposal,model=analyse_pair(left,right,shared,generate);reviewed+=1
-   if not proposal["linked"]: rejected+=1;continue
-   linked+=1
-   if args.commit: core.propose_relationship(relationship_db,"paperless",left_id,"paperless",right_id,proposal["relation"],proposal["confidence"],proposal["evidence"],model)
+   proposal,model=analyse_pair(left,right,shared,generate)
+   if not proposal["linked"]: rejected+=1;reviewed+=1;continue
   except Exception:
    invalid+=1
-   core.exception(relationship_db,"document_relationship",f"{left_id}:{right_id}","invalid_local_ai_proposal")
- print(f"PIP_LINK_CANDIDATES={len(pairs)}");print(f"PIP_LINK_REVIEWED={reviewed}");print(f"PIP_LINK_PROPOSED={linked}");print(f"PIP_LINK_REJECTED={rejected}");print(f"PIP_LINK_INVALID={invalid}");print(f"PIP_LINK_PERSISTED={'YES' if args.commit else 'NO'}");print("PIP_LINK_PRIVACY=LOCAL_ONLY");print("PIP_LINK_PAPERLESS_WRITEBACK=NONE");print("PIP_LINK_AUTHORITATIVE_MUTATION=NONE")
- return 0 if reviewed>0 else 1
+   if args.commit: core.exception(relationship_db,"document_relationship",f"{left_id}:{right_id}","invalid_local_ai_proposal")
+   continue
+  try:
+   if args.commit: core.propose_relationship(relationship_db,"paperless",left_id,"paperless",right_id,proposal["relation"],proposal["confidence"],proposal["evidence"],model)
+  except Exception as exc:
+   relationship_db.rollback()
+   write_errors+=1
+   print("PIP_LINK_STORE_ERROR="+type(exc).__name__)
+   continue
+  linked+=1;reviewed+=1
+ print(f"PIP_LINK_STORE_ERRORS={write_errors}")
+ print(f"PIP_LINK_CANDIDATES={len(pairs)}");print(f"PIP_LINK_REVIEWED={reviewed}");print(f"PIP_LINK_PROPOSED={linked}");print(f"PIP_LINK_REJECTED={rejected}");print(f"PIP_LINK_INVALID={invalid}");print(f"PIP_LINK_PERSISTED={'YES' if args.commit and linked and not write_errors else 'NO'}");print("PIP_LINK_PRIVACY=LOCAL_ONLY");print("PIP_LINK_PAPERLESS_WRITEBACK=NONE");print("PIP_LINK_AUTHORITATIVE_MUTATION=NONE")
+ return 0 if reviewed>0 and not write_errors else 1
 if __name__=="__main__": raise SystemExit(main())

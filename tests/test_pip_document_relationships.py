@@ -36,3 +36,34 @@ def test_ai_proposal_requires_review_before_authoritative_link(tmp_path):
 def test_low_confidence_proposal_is_rejected(tmp_path):
  db=core.connect(tmp_path/"relationships.db")
  assert core.propose_relationship(db,"paperless",1,"paperless",2,"supports",.4,["date:2026-01-01"],"model")=="REJECTED"
+
+def test_commit_accounting(tmp_path):
+ import contextlib,io,sqlite3,sys,types
+ from unittest.mock import patch
+ broker=types.ModuleType("governor.ai_broker")
+ broker.generate=lambda *a,**kw: None
+ for case in ("rejected","invalid","stored","store_error"):
+  path=tmp_path/(case+".sqlite")
+  db=core.connect(path)
+  proposal={"linked":case!="rejected","relation":"supports","confidence":.8,"evidence":["date:2026-01-01"]}
+  out=io.StringIO()
+  with contextlib.ExitStack() as stack:
+   enter=stack.enter_context
+   enter(patch.dict(sys.modules,{"governor.ai_broker":broker}))
+   enter(patch.object(sys,"argv",["links","--commit"]))
+   enter(patch.object(links.state,"connect",return_value=None))
+   enter(patch.object(links.core,"connect",return_value=db))
+   enter(patch.object(links,"read_records",return_value=[(1,intel()),(2,intel())]))
+   enter(patch.object(links,"analyse_pair",return_value=(proposal,"test"),side_effect=ValueError if case=="invalid" else None))
+   if case=="store_error":
+    enter(patch.object(links.core,"propose_relationship",side_effect=sqlite3.OperationalError("private detail")))
+   with contextlib.redirect_stdout(out): rc=links.main()
+  fields=dict(line.split("=",1) for line in out.getvalue().splitlines())
+  assert "private detail" not in out.getvalue()
+  assert rc==int(case in ("invalid","store_error"))
+  assert fields["PIP_LINK_PERSISTED"]==("YES" if case=="stored" else "NO")
+  for field,expected in (("STORE_ERRORS","store_error"),("INVALID","invalid"),("REJECTED","rejected"),("PROPOSED","stored")):
+   assert int(fields["PIP_LINK_"+field])==int(case==expected)
+  assert db.execute("select count(*) from relationship_proposal").fetchone()[0]==int(case=="stored")
+  assert db.execute("select count(*) from relationship").fetchone()[0]==0
+  db.close()
