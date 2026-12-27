@@ -81,6 +81,7 @@ jobs:
       (github.event_name == 'issues' && (
         ((github.event.issue.title == 'LifeOS Deploy: install-audiobooks' || github.event.issue.title == 'LifeOS Deploy: audit-audiobooks-access' || github.event.issue.title == 'LifeOS Deploy: configure-audiobooks-access' || github.event.issue.title == 'LifeOS Deploy: backup-audiobooks') &&
          contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association)) ||
+        (contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association) && (
         github.event.issue.title == 'LifeOS Deploy: discover-house-status' ||
         github.event.issue.title == 'LifeOS Deploy: deploy-house-status-dashboard' ||
         github.event.issue.title == 'LifeOS Deploy: deploy-ha-control-bridge' ||
@@ -114,6 +115,7 @@ jobs:
         github.event.issue.title == 'LifeOS Deploy: controlled-tower-shutdown-proof' ||
         github.event.issue.title == 'LifeOS Deploy: audit-paperless-runtime' ||
         github.event.issue.title == 'LifeOS Deploy: restore-paperless'
+        ))
       ))
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 30
