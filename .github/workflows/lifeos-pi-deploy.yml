@@ -78,9 +78,9 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' ||
       github.event_name == 'push' ||
-      (github.event_name == 'issues' && (
-        ((github.event.issue.title == 'LifeOS Deploy: install-audiobooks' || github.event.issue.title == 'LifeOS Deploy: audit-audiobooks-access' || github.event.issue.title == 'LifeOS Deploy: configure-audiobooks-access' || github.event.issue.title == 'LifeOS Deploy: backup-audiobooks') &&
-         contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association)) ||
+      (github.event_name == 'issues' &&
+       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association) && (
+        github.event.issue.title == 'LifeOS Deploy: install-audiobooks' || github.event.issue.title == 'LifeOS Deploy: audit-audiobooks-access' || github.event.issue.title == 'LifeOS Deploy: configure-audiobooks-access' || github.event.issue.title == 'LifeOS Deploy: backup-audiobooks' ||
         github.event.issue.title == 'LifeOS Deploy: discover-house-status' ||
         github.event.issue.title == 'LifeOS Deploy: deploy-house-status-dashboard' ||
         github.event.issue.title == 'LifeOS Deploy: deploy-ha-control-bridge' ||
