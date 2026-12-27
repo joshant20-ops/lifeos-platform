@@ -2,6 +2,58 @@
 
 Reconciled 27 December 2026. Sole programme priority document upon adoption. Issue #24 is the execution index, not a competing roadmap. Existing PI, ENG, OTS, M and historical issue identifiers are traceability labels, not additional programme stages. Preserve previous roadmap in Git history and acceptance evidence in existing issues.
 
+## Direction
+
+Deliver useful household capabilities with minimal maintenance. Organise the programme around **user-facing products and outcomes**, while specialist applications retain their own authority.
+
+### Product map
+
+- **Core / Reliability** — storage, recovery, monitoring, networking and security.
+- **Projects & Assistant** — Projects, Attention, email, documents, calendar and Ask LifeOS.
+- **Finance** — accounts, transactions, budgets, goals, forecasting and recommendations.
+- **Home** — Home Assistant, devices, security and household automation.
+- **Energy** — Predbat, Enphase, tariffs, EV integration and economic optimisation.
+- **Media** — audiobook/download/library capabilities where selected.
+- **Engineering / Platform** — Codex-assisted development, local runtime AI, OpenHands and later adaptive learning.
+
+LifeOS is the **coordination, correlation, intelligence and attention layer**, not a replacement for specialist applications. Home Assistant owns household devices/presentation; Predbat optimisation; Enphase hardware integration; Octopus tariffs; Paperless documents; email/calendar providers their source records; the Finance application its financial ledger; OpenHands engineering execution where accepted. GitHub owns canonical source. The Pi control boundary owns privacy, credentials, bounded privilege, deployment, independent verification and evidence.
+
+### Shared LifeOS concepts
+
+Use a small shared organisational model without creating a universal datastore:
+
+- **Project** — finite outcome with a lifecycle, e.g. buy/collect a vehicle or complete a trip.
+- **Area** — ongoing responsibility, e.g. House, Cars, Homelab or Energy.
+- **Routine** — recurring obligation, e.g. MOT, insurance renewal or boiler service.
+- **Reference** — useful evidence/information with no current obligation.
+- **Attention** — common derived output across specialist systems: `ACTION / WAITING / WATCH / INFORMATION / COMPLETE`.
+
+A Project is the user-facing representation of a persistent LifeOS matter. Existing authorities keep their records; LifeOS derives relationships between them. A project may therefore correlate EmailOps evidence, Paperless documents, Finance records, Home Assistant state, calendar events and other authoritative sources without copying their authority.
+
+Use **outcome-first organisation throughout Projects & Attention**, including small and single-source matters. A retailer, lender, payment provider and courier can contribute to one outcome; sender/company is not the organising boundary. Expose a source-backed consolidated timeline wherever accepted evidence allows it. Unconfirmed outcomes and uncertain links remain explicit; do not fabricate goals, historical events or completion to fill gaps. This does not require new Areas/Routines/Reference infrastructure during #1498.
+
+Automatic grouping improvements should reuse accepted reply ancestry and explicit split-parcel/order evidence, with whole-component case/order conflict checks and relationship provenance. Conversation grouping remains a candidate outcome; it does not prove completion. Verify actual consumed group counts and corpus quality, not only synthetic replay or successful deployment.
+
+Reconcile obligation state through one shared source-backed policy across outcomes. Preserve the specific action/issuer/reference scope of each accepted observation, so a later fact can resolve that obligation without closing other steps in the same project. Reuse the existing PA publisher and owner overlay; unresolved evidence remains explicit. Tesla, retailer/courier, household and other cases are acceptance examples, not separate hard-coded programmes.
+
+Every Project should have a clear outcome and close when that outcome is reached. Permanent responsibilities belong under Areas rather than becoming never-ending projects.
+
+### AI boundary
+
+Use cloud development intelligence such as Codex to design, implement, test and debug where authorised, but keep private production LifeOS data local. Production classification, correlation, summarisation and answering remain local-first. Build provider boundaries and accepted test corpora so stronger local AI can replace or improve runtime reasoning without redesigning the product.
+
+Prefer installed functionality, native configuration/integrations, mature open-source software, then thin glue. Add bespoke components only for a demonstrated gap. No general backend, duplicate task database, notification framework or AI-agent layer for hypothetical consumers.
+
+
+## Finance product requirements
+
+The 27 October 2026 deferral is historical. The owner subsequently resumed Finance and active development has started. #17 is therefore part of the current programme again.
+
+Current product direction is a secure self-hosted finance application with separate real-account and virtual-category accounting, immutable dated events, continuous category carry-forward, configurable budgets, multiple goals, forecasting and recommendations. Existing prototype/accounting work must be treated as implementation progress, not production acceptance until its current repository/runtime evidence is reconciled.
+
+Finance remains a specialist authority. LifeOS should consume useful derived finance Attention — for example a goal projected to miss its target or a material budget exception — rather than duplicate the ledger.
+
+
 ## Mandatory consolidation and completion programme
 
 Added 27 December 2026 following [build audit](https://github.com/joshant20-ops/homelab-control/issues/6#issuecomment-8118426979). These C identifiers are execution gates within this roadmap, not a separate roadmap. Existing issue owners retain responsibility. No new framework, scheduler or database to manage consolidation. Source duplication is not proof of simultaneous runtime ownership.
