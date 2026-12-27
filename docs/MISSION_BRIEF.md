@@ -6,7 +6,7 @@
 
 This document defines what LifeOS is trying to become and the engineering rules that govern it. It is intentionally more stable than GitHub issues, runtime evidence, or work logs.
 
-For current priorities use [UNIFIED_ROADMAP.md](UNIFIED_ROADMAP.md). Finance & Assets is deferred by owner decision (27 Oct 2026), with no active delivery or dependency. Older work logs and finance ambitions below are historical only; they cannot reactivate this scope.
+For current priorities use [UNIFIED_ROADMAP.md](UNIFIED_ROADMAP.md). The 27 Oct Finance deferral is historical; current Finance scope and priority are governed exclusively by the unified roadmap.
 
 For current implementation state, use GitHub issues plus live runtime evidence. **Current reality outranks stale issue text.**
 
