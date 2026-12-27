@@ -1,125 +1,14 @@
 name: OpenHands Canvas File Trace
-# Runtime refresh: 2026-09-28 workspace diagnostic pr
-
+# C06 quarantine. Historical diagnostic is preserved in Git history.
+# Do not restore public runner access or automatic invocation.
 on:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/openhands-canvas-trace.yml']
-  pull_request:
-    paths: ['.github/workflows/openhands-canvas-trace.yml']
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
-  trace:
-    runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 5
+  quarantined:
+    if: ${{ false }}
+    runs-on: ubuntu-latest
     steps:
-      - name: Trace acceptance file end to end
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          bash -s <<'REMOTE'
-          set -Eeuo pipefail
-          cid32="edcd93c4a05d496e9ee79a367415fdd0"
-          cid_uuid="${cid32:0:8}-${cid32:8:4}-${cid32:12:4}-${cid32:16:4}-${cid32:20:12}"
-          echo '=== CONTAINER / IMAGE ==='
-          docker inspect lifeos-agent-canvas --format 'image={{.Config.Image}} status={{.State.Status}}'
-          echo '=== WORKSPACE PATHS ==='
-          docker exec lifeos-agent-canvas sh -c "for p in /home/openhands/workspace/project/$cid32 /home/openhands/workspace/project/$cid_uuid /workspace/project/$cid32 /workspace/project/$cid_uuid; do echo PATH=\$p; if test -e \"\$p\"; then ls -la \"\$p\"; else echo MISSING; fi; done"
-          echo '=== FIND FILE ==='
-          docker exec lifeos-agent-canvas sh -c "find /home/openhands /workspace /projects -name canvas-acceptance.txt -print 2>/dev/null || true"
-          echo '=== VERIFY PRE-EXISTING ACCEPTANCE FILE ==='
-          existing="$(docker exec lifeos-agent-canvas cat "/home/openhands/workspace/project/$cid32/canvas-acceptance.txt")"
-          test "$existing" = 'Agent Canvas Pi5 functional acceptance PASS'
-          echo ACCEPTANCE_FILE_PREEXISTING_EXACT=PASS
-          echo '=== WORKSPACE SESSION COOKIE THROUGH HTTPS INGRESS ==='
-          api_key="$(docker exec lifeos-agent-canvas sh -c 'cat /home/openhands/.openhands/agent-canvas/api-key.txt 2>/dev/null || true')"
-          if test -n "$api_key"; then
-            curl -ksS -c /tmp/ws_cookies -D /tmp/ws_headers -o /tmp/ws_body -X POST \
-              -H 'Host: 192.168.0.203:8443' \
-              -H 'Origin: https://192.168.0.203:8443' \
-              -H "X-Session-API-Key: $api_key" \
-              https://127.0.0.1:8443/api/auth/workspace-session >/dev/null
-            grep -i '^set-cookie:' /tmp/ws_headers | sed -E 's/(oh_workspace_session_key=)[^;]+/\\1<redacted>/I' || true
-            code=$(curl -ksS -b /tmp/ws_cookies -o /tmp/ws_file -w '%{http_code}' \
-              -H 'Host: 192.168.0.203:8443' \
-              "https://127.0.0.1:8443/api/conversations/$cid32/workspace/canvas-acceptance.txt" || true)
-            echo "HTTPS_WORKSPACE_FILE_STATUS=$code"
-            test "$code" = 200
-            test "$(cat /tmp/ws_file)" = 'Agent Canvas Pi5 functional acceptance PASS'
-            echo HTTPS_WORKSPACE_FILE_CONTENT=PASS
-          else
-            echo 'API_KEY_PATH_NOT_FOUND'
-          fi
-          echo '=== CONVERSATION EFFECTIVE STATE ==='
-          if test -n "$api_key"; then
-            docker exec -i -e CID="$cid32" -e SESSION_API_KEY="$api_key" lifeos-agent-canvas python - <<'PY'
-          import json, os, urllib.request
-          cid=os.environ["CID"]; key=os.environ["SESSION_API_KEY"]
-          req=urllib.request.Request(f"http://127.0.0.1:18000/api/conversations/{cid}",headers={"X-Session-API-Key":key})
-          with urllib.request.urlopen(req,timeout=5) as r: d=json.load(r)
-          print(json.dumps({
-            "id":d.get("id"),
-            "conversation_url":d.get("conversation_url"),
-            "workspace":d.get("workspace"),
-            "execution_status":d.get("execution_status"),
-            "runtime_info":d.get("runtime_info"),
-          },indent=2,default=str))
-          PY
-            code=$(curl -sS -o /tmp/bash_body -w '%{http_code}' -X POST \
-              -H "X-Session-API-Key: $api_key" -H 'Content-Type: application/json' \
-              --data '{"command":"pwd; find . -maxdepth 2 -type f -not -path \"*/.git/*\" -print","cwd":"/home/openhands/workspace/project/edcd93c4a05d496e9ee79a367415fdd0","timeout":10}' \
-              http://127.0.0.1:18000/api/bash/execute_bash_command || true)
-            echo "AUTHENTICATED_BASH_STATUS=$code"
-            python3 -c 'import json; d=json.load(open("/tmp/bash_body")); print("AUTHENTICATED_BASH_STDOUT="+repr(d.get("stdout"))); print("AUTHENTICATED_BASH_STDERR="+repr(d.get("stderr"))); print("AUTHENTICATED_BASH_EXIT="+repr(d.get("exit_code")))' || head -c 500 /tmp/bash_body
-          fi
-          echo '=== ROUTES WITHOUT AUTH ==='
-          for cid in "$cid32" "$cid_uuid"; do
-            code=$(curl -sS -o /tmp/body -w '%{http_code}' "http://127.0.0.1:8000/api/conversations/$cid/workspace/canvas-acceptance.txt" || true)
-            echo "cid=$cid status=$code bytes=$(wc -c </tmp/body)"
-            head -c 300 /tmp/body | tr '\n' ' '; echo
-          done
-          echo '=== RECENT ROUTE LOGS ==='
-          docker logs --since 30m lifeos-agent-canvas 2>&1 | grep -Ei 'workspace|canvas-acceptance|execute_bash_command|401|404|422|500|workspace-session' | tail -200 || true
-          echo '=== HTTPS INGRESS REQUESTS ==='
-          docker logs --since 30m lifeos-agent-canvas-tls 2>&1 | grep -Ei 'workspace|canvas-acceptance|execute_bash_command|401|404|422|500|workspace-session' | tail -200 || true
-          REMOTE
-
-      - name: Trace LifeOS workspace renderer safely
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          for root in /opt/stacks/homeassistant/config /home/joshan; do
-            [[ -d "$root" ]] || continue
-            while IFS= read -r -d '' file; do
-              if grep -Ilq -m1 -E 'P01-B01|Open P07 Chat|Identifier Index|No current high-priority LifeOS items' "$file" 2>/dev/null; then
-                stat -c 'WORKSPACE_MATCH path=%n size=%s mtime=%y' "$file"
-                sha256sum "$file" | sed 's/^/WORKSPACE_MATCH_SHA256 /'
-              fi
-            done < <(find "$root" -xdev -type f \( -name '*.html' -o -name '*.js' -o -name '*.json' -o -name '*.py' -o -name '*.md' \) -print0 2>/dev/null)
-          done
-          python3 - <<'PY'
-import json, pathlib
-root=pathlib.Path('/opt/stacks/homeassistant/config/.storage')
-for p in sorted(root.glob('lovelace*')):
-    if not p.is_file(): continue
-    try: d=json.loads(p.read_text())
-    except Exception: continue
-    cfg=d.get('data',{}).get('config',{})
-    views=cfg.get('views',[]) if isinstance(cfg,dict) else []
-    titles=[]
-    for v in views:
-        titles.append('VIEW:'+str(v.get('title') or v.get('path') or '<untitled>'))
-        for card in v.get('cards',[]):
-            if isinstance(card,dict) and card.get('title'): titles.append('CARD:'+str(card['title']))
-    if any('P01-' in x or 'LifeOS' in x for x in titles):
-        print(f'DASHBOARD path={p} size={p.stat().st_size} mtime={p.stat().st_mtime_ns}')
-        print('DASHBOARD_TITLES='+' | '.join(titles[:80]))
-PY
-          echo WORKSPACE_UNITS_BEGIN
-          systemctl list-unit-files --no-legend 2>/dev/null | awk 'tolower($1) ~ /lifeos|dashboard|workspace/ {print $1, $2}' | head -100
-          systemctl list-timers --all --no-legend 2>/dev/null | awk 'tolower($0) ~ /lifeos|dashboard|workspace/ {print}' | head -100
-          echo WORKSPACE_UNITS_END
+      - run: echo 'Retired diagnostic. See programme tracker 24.'
