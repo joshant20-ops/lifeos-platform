@@ -4,13 +4,6 @@ on:
   workflow_dispatch:
   schedule:
     - cron: '17 3 * * *'
-  push:
-    branches: [main]
-    paths:
-      - 'scripts/lifeos-pip-document-links.py'
-      - 'scripts/lifeos-pip-p6-p10-core.py'
-      - 'tests/test_pip_document_relationships.py'
-      - '.github/workflows/lifeos-pip-document-links.yml'
 
 permissions:
   contents: read
