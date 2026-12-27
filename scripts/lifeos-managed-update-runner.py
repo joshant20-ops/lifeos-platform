@@ -27,7 +27,7 @@ LAUNCHER = Path("/usr/local/sbin/ha-update")
 LAUNCHER_SHA = "1cd1d51fc1e5717879a7a0d5273d3c26c740478f3c1dda35aaa21700fde694f4"
 # Coordinated Core updater upgrade: accept only the two exact reviewed archives.
 LAUNCHER_SHAS = frozenset((LAUNCHER_SHA,
-    "a1ddbbeb449d79085b46e83b08177a36cbd797036e61b66ee65abca2ed96b4c5"))
+    "0557ca726fcdcf5c5d0bf461ca0231230d360926f164dd3c7878eb6e5925d7b3"))
 REPO = "/mnt/synology-backups/restic/lifeos-pi5"
 PASSWORD_FILE = "/etc/lifeos/restic-password"
 JOURNAL = STATE / "managed-predbat-attempt.json"
