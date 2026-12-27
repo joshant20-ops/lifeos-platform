@@ -9,7 +9,7 @@ mountpoint -q /mnt/synology-backups || {
     exit 1
 }
 
-restic backup \
+restic --retry-lock 2m backup \
     --exclude-file=/etc/lifeos/restic-excludes \
     --tag lifeos-pi5 \
     /etc/systemd/system \
@@ -20,7 +20,7 @@ restic backup \
     /mnt/docker-data/automation/secrets \
     /mnt/docker-data/audiobookshelf
 
-restic forget \
+restic --retry-lock 2m forget \
     --tag lifeos-pi5 \
     --keep-daily 7 \
     --keep-weekly 4 \
