@@ -150,13 +150,13 @@ The capability backlog is managed in the central portfolio/index issue rather th
 - calendar, scheduling, email and document workflows;
 - Home Assistant / infrastructure / smart-home coordination;
 - energy optimisation and opportunity alerting;
-- finance delivery is deferred indefinitely; historical ambitions require explicit owner reselection;
+- Finance scope and sequencing follow the unified roadmap (#17).
 - vehicles, EV and travel context;
 - knowledge, provenance and Ask LifeOS;
 - proactive cross-domain assistance;
 - mature governed self-maintenance.
 
-The portfolio index may reprioritise these streams without changing this mission.
+The portfolio index tracks execution against the unified roadmap.
 
 ---
 
@@ -182,7 +182,7 @@ Credentials, recipient consent and household notification preferences remain gen
 
 ---
 
-## 9. Finance mission — DEFERRED, historical proposal
+## 9. Finance mission — see the unified roadmap for current scope
 
 LifeOS Finance should combine useful personal money management with rigorous bookkeeping/tax preparation while keeping private financial data local by default.
 

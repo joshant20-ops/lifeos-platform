@@ -60,11 +60,11 @@ Added 27 December 2026 following [build audit](https://github.com/joshant20-ops/
 
 | Gate | Work and terminal acceptance | Owner / initial status |
 |---|---|---|
-| C01 | Adopt this roadmap; redirect subordinate priority documents and issue index; preserve historical evidence | #24 / draft PR2154 |
-| C02 | Inventory four repositories, active branches, PRs, workflows and canonical artifacts; classify retained/candidate/superseded | homelab-control #6 / partial |
-| C03 | Read-only host inventory of containers, image IDs, compose owners, enabled/active services, timers, cron, runner identities and entrypoint hashes; redact secrets | #6 / pending fresh runtime |
-| C04 | Record each capability's source, test result, deployed revision and operational acceptance separately; unknown remains unknown | #6 / partial |
-| C05 | Map callers, data ownership, triggers, privileges and recovery dependencies before retirement | #6 / pending |
+| C01 | Adopt this roadmap; redirect subordinate priority documents and issue index; preserve historical evidence | #24 / adopted via #2154 |
+| C02 | Inventory four repositories, active branches, PRs, workflows and canonical artifacts; classify retained/candidate/superseded | homelab-control #6 / refs and dispositions recorded |
+| C03 | Read-only host inventory of containers, image IDs, compose owners, enabled/active services, timers, cron, runner identities and entrypoint hashes; redact secrets | #6 / runtime sample captured |
+| C04 | Record each capability's source, test result, deployed revision and operational acceptance separately; unknown remains unknown | #6 / evidence matrix recorded |
+| C05 | Map callers, data ownership, triggers, privileges and recovery dependencies before retirement | #6 / dependencies recorded, retirement holds active |
 | C06 | Codex + hosted CI + existing domain tests; reconcile branch-only work in small reviewed PRs; retire obsolete OpenHands workflows only after caller check | #6 ENG-01/04 |
 | C07 | Existing bounded broker + reviewed transactions + Ansible; isolate runner from broad sudo/Docker privilege; demonstrate fixed noncritical deployment, negative authorization tests and rollback | #6 ENG-02/04 |
 | C08 | One scheduling owner per operation; preserve HA 05:45 and Predbat 04:17; verify no duplicate triggers or missed work | #6 / PI05/06 |
@@ -75,7 +75,7 @@ Added 27 December 2026 following [build audit](https://github.com/joshant20-ops/
 | C13 | Native IQ where parity demonstrated; retain source-linked legacy consumer until retrieval, provenance, persistence and recovery pass | #2122 M11–M13 |
 | C14 | One authoritative task lifecycle; reconcile EmailOps and PA consumers; prove source links, dedup, closure and mobile usability | #1498 |
 | C15 | For each proven duplicate: compare behavior, select owner, test migration and rollback, switch one target, verify parity, disable old triggers, archive and prevent redeployment; no deletion of recovery | owning issue |
-| C16 | Reconcile actual deployed hashes and reviewed source into canonical main; resolve conflicts and broad CI failures (last recorded validation failed, security passed); verify installed broker no longer exposes retired deploy-backlog-runner after safe migration | #6 / PR2152/2153 |
+| C16 | Reconcile actual deployed hashes and reviewed source into canonical main; resolve conflicts and broad CI failures (LifeOS CI passed on 90bc935a, two OpenHands workflows failed); verify installed broker no longer exposes retired deploy-backlog-runner after safe migration | #6 / PR2152/2153 |
 | C17 | Finish reliability: isolated forecast DB benchmark before live migration, NAS reserve, startup retries, failed automation and Canvas resource test; SSD hardware lane independent | #3 PI03–08 |
 | C18 | Finish Paperless M01–M14, PA, Finance and Home in existing priority order; require actual end-to-end production acceptance rather than new prototypes | #2122/#1498/#17 |
 | C19 | Final operational sign-off: current inventory matches canonical source, no competing active owners, protected service health, recovery, scheduled cycles, alerts, CI and durable evidence; observe normal operation and resolve defects | #24 |
@@ -84,7 +84,9 @@ Execution: C01–C05 first, C07/C11 safety prerequisites before relevant mutatio
 
 For every capability record: canonical repository/ref/path; installed digest/version; active owner and trigger; dependent callers/data; test and runtime evidence; recovery/rollback; retirement status; next action/blocker. State transitions DISCOVERED → ATTRIBUTED → TESTED → DEPLOYED → VERIFIED; superseded path RETIREMENT_PENDING → DISABLED_VERIFIED → ARCHIVED. A green CI job is not production acceptance. Unknown or inaccessible runtime is not a PASS. Track blockers in existing #6/#3 and owning issues, not a new queue. No background job claimed without a real job receipt.
 
-Current next action: C03/C05 fresh bounded inventory and C07 secure execution reconciliation; C09 scheduled HA acceptance and C11 backup evidence independently. No repeat HA installer. Existing Predbat strategy remains untouched. PI04 isolated SQLite benchmark remains outstanding (earlier EXPLAIN claim corrected in audit). Historical Paperless notes below are dated evidence, not active stop instructions; current owner authorization and gates above govern.
+Phase 0 inventory closed on 27 December 2026. The private evidence register in homelab-control #6 records the source manifest, host observations and dependency map. Unknowns remain explicit and block retirement. This milestone establishes the baseline only. C19 remains open.
+
+Next actions are C07 execution isolation and C06 hosted workflow review, with C09 scheduled acceptance and C11 recovery evidence in parallel. No repeat HA installer. Existing Predbat strategy remains untouched. PI04 isolated SQLite benchmark remains outstanding (earlier EXPLAIN claim corrected in audit). Historical Paperless notes below are dated evidence, not active stop instructions; current owner authorization and gates above govern.
 
 ## Execution queue
 
