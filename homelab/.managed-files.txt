@@ -261,6 +261,7 @@ opt/stacks/zwave-js-ui/docker-compose.yml
 usr/local/sbin/export-lifeos-job-records
 usr/local/sbin/export-storage-summary
 usr/local/sbin/ha-update
+usr/local/sbin/ha-update.previous-0557ca726fcdcf5c5d0bf461ca0231230d360926f164dd3c7878eb6e5925d7b3
 usr/local/sbin/ha-update.previous-1cd1d51fc1e5717879a7a0d5273d3c26c740478f3c1dda35aaa21700fde694f4
 usr/local/sbin/ha-update.previous-292332cf3d9b4e74f0f15ee671b00c5994564533e95f127829ebc2d6e999120e
 usr/local/sbin/ha-update.previous-31259070643cad8a2d808c33eeeeb7800576c9addcb771f53e0163d17a0b0d01
