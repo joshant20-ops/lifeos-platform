@@ -124,7 +124,7 @@ jobs:
       # expression as a plain YAML scalar makes the workflow invalid before
       # any job can be created.
       LIFEOS_OPERATION: >-
-        ${{ github.event_name == 'push' && (github.event.head_commit.modified && contains(github.event.head_commit.modified, 'deploy-triggers/house-status-dashboard') && 'deploy-house-status-dashboard' || github.event.head_commit.added && contains(github.event.head_commit.added, 'deploy-triggers/house-status-dashboard') && 'deploy-house-status-dashboard' || github.event.head_commit.modified && contains(github.event.head_commit.modified, 'deploy-triggers/ha-control-bridge') && 'deploy-ha-control-bridge' || github.event.head_commit.added && contains(github.event.head_commit.added, 'deploy-triggers/ha-control-bridge') && 'deploy-ha-control-bridge' || github.event.head_commit.modified && contains(github.event.head_commit.modified, 'deploy-triggers/tower-metrics') && 'deploy-tower-metrics' || github.event.head_commit.added && contains(github.event.head_commit.added, 'deploy-triggers/tower-metrics') && 'deploy-tower-metrics' || github.event.head_commit.modified && contains(github.event.head_commit.modified, 'governor/privacy-domain-policy.json') && 'deploy-governor-managed-engineer' || github.event.head_commit.added && contains(github.event.head_commit.added, 'governor/privacy-domain-policy.json') && 'deploy-governor-managed-engineer' || 'deploy-energy-opportunity-api') || github.event_name == 'issues' &&
+        ${{ github.event_name == 'push' && 'unresolved' || github.event_name == 'issues' &&
         (github.event.issue.title == 'LifeOS Deploy: backup-audiobooks' && 'backup-audiobooks' ||
         github.event.issue.title == 'LifeOS Deploy: configure-audiobooks-access' && 'configure-audiobooks-access' ||
         github.event.issue.title == 'LifeOS Deploy: audit-audiobooks-access' && 'audit-audiobooks-access' ||
@@ -169,6 +169,60 @@ jobs:
           ref: main
           fetch-depth: 0
 
+      - name: Resolve one reviewed push operation from the entire commit range
+        if: github.event_name == 'push'
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I -B - <<'PYTHON'
+          import os, re, subprocess
+          routes = {
+              'homelab/live/mnt/docker-data/automation/repos/LifeOS-Energy/app/main.py': 'deploy-energy-opportunity-api',
+              'homelab/live/mnt/docker-data/automation/repos/LifeOS-Energy/app/routers/energy.py': 'deploy-energy-opportunity-api',
+              'homelab/live/mnt/docker-data/automation/repos/LifeOS-Energy/app/services/history.py': 'deploy-energy-opportunity-api',
+              'homelab/live/mnt/docker-data/automation/repos/LifeOS-Energy/app/services/octopus.py': 'deploy-energy-opportunity-api',
+              'homelab/live/mnt/docker-data/automation/repos/LifeOS-Energy/app/services/octopus_cache.py': 'deploy-energy-opportunity-api',
+              'homelab/live/mnt/docker-data/automation/repos/LifeOS-Energy/app/routers/opportunities.py': 'deploy-energy-opportunity-api',
+              'homelab/live/mnt/docker-data/automation/repos/LifeOS-Energy/app/services/opportunities.py': 'deploy-energy-opportunity-api',
+              'homelab/live/opt/stacks/homeassistant/config/packages/lifeos_energy_attention.yaml': 'deploy-energy-opportunity-api',
+              'homelab/live/opt/stacks/homeassistant/config/scripts/lifeos_energy_attention_sensor.py': 'deploy-energy-opportunity-api',
+              'scripts/lifeos-deploy-energy-opportunity-api.sh': 'deploy-energy-opportunity-api',
+              'scripts/lifeos-energy-history-live-acceptance.py': 'deploy-energy-opportunity-api',
+              'tests/test_energy_opportunity_service.py': 'deploy-energy-opportunity-api',
+              'deploy-triggers/house-status-dashboard': 'deploy-house-status-dashboard',
+              'deploy-triggers/ha-control-bridge': 'deploy-ha-control-bridge',
+              'deploy-triggers/tower-metrics': 'deploy-tower-metrics',
+              'governor/autonomous_agent.py': None,
+              'governor/privacy-domain-policy.json': 'deploy-governor-managed-engineer',
+              'governor/systemd/lifeos-autonomous-agent.service': None,
+          }
+
+          def resolve(raw):
+              changed = {os.fsdecode(path) for path in raw.split(b"\0") if path}
+              matches = {routes[p] for p in changed if p in routes}
+              if len(matches) != 1 or None in matches:
+                  raise SystemExit("Unmapped or mixed push. Review the intended operation.")
+              return matches.pop()
+
+          before, after = os.environ["BEFORE_SHA"], os.environ["GITHUB_SHA"]
+          if not all(re.fullmatch("[0-9a-f]{40}", x) and x != "0"*40 for x in (before, after)):
+              raise SystemExit("Missing push endpoints")
+          git = ["git", "--no-pager"]
+          if subprocess.check_output(git + ["rev-parse", "HEAD"]).decode().strip() != after:
+              raise SystemExit("Superseded push")
+          subprocess.run(git + ["merge-base", "--is-ancestor", before, after], check=True)
+          args = git + ["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff"]
+          changed = subprocess.check_output(args + [before, after, "--"])
+          operation = resolve(changed)
+          for path in set(map(os.fsdecode, changed.split(b"\0"))) & routes.keys():
+              if not os.path.isfile(path) or os.path.islink(path):
+                  raise SystemExit("Removed or linked deployment input")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write("LIFEOS_OPERATION=" + operation + "\n")
+          PYTHON
+
       - name: Verify runner identity and canonical checkout
         shell: bash
         run: |
@@ -178,6 +232,10 @@ jobs:
           test "$RUNNER_ARCH" = ARM64
           cd /home/joshan/lifeos-platform
           git fetch --prune origin main
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            test "$LIFEOS_OPERATION" != unresolved
+            test "$(git rev-parse origin/main)" = "$GITHUB_SHA"
+          fi
           if [[ "$LIFEOS_OPERATION" == deploy-snapshot-exporter || "$LIFEOS_OPERATION" == audit-paperless-runtime ]]; then
             status="$(git status --porcelain --untracked-files=all)"
             test -z "$status"
