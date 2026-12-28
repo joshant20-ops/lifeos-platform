@@ -88,5 +88,5 @@
 - Personal Privacy Guardian profiles/data
 
 ## Snapshot Coverage
-- Managed files: 301
+- Managed files: 302
 
