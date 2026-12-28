@@ -8,10 +8,6 @@ on:
       - tests/test_mqtt_log_review.py
       - governor/mqtt_live_disposal.py
       - tests/test_mqtt_retained_log_disposal.py
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/storage-mqtt-log-review.yml
   schedule:
     - cron: '20 3 1 * *'
 
@@ -37,9 +33,8 @@ jobs:
     if: >-
       github.repository == 'joshant20-ops/lifeos-platform' &&
       github.ref == 'refs/heads/main' &&
-      ((github.event_name == 'schedule' && github.run_attempt == 1) ||
-       (github.event_name == 'push' && github.run_attempt <= 3 && github.actor == github.repository_owner &&
-        github.triggering_actor == github.repository_owner))
+      github.event_name == 'schedule' && github.run_attempt == 1 &&
+      vars.LIFEOS_MQTT_MONTHLY_OWNER != 'systemd'
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     concurrency:
       group: lifeos-pi5-control
@@ -57,10 +52,5 @@ jobs:
           git merge --ff-only origin/main
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test -z "$(git status --porcelain --untracked-files=all)"
-          sudo -n install -o root -g root -m 0755 homelab/live/usr/local/sbin/lifeos-deploy-gateway /usr/local/sbin/lifeos-deploy-gateway
           cmp -s homelab/live/usr/local/sbin/lifeos-deploy-gateway /usr/local/sbin/lifeos-deploy-gateway
-          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
-            sudo -n /usr/local/sbin/lifeos-deploy-gateway storage-mqtt-log-review monthly
-          else
-            sudo -n /usr/local/sbin/lifeos-deploy-gateway storage-mqtt-verified-reclaim
-          fi
+          sudo -n /usr/local/sbin/lifeos-deploy-gateway storage-mqtt-log-review monthly
