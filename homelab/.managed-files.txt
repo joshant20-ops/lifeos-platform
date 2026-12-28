@@ -273,6 +273,7 @@ usr/local/sbin/ha-update.previous-67dbc1f5fe3dda3c3999941562c6bc90208155ab7af14f
 usr/local/sbin/ha-update.previous-b3b3cde95b338f0d4947beba07578ccf31890b375d3ed915d6f5ed566e662f1a
 usr/local/sbin/ha-update.previous-c28662932284e8ae01c55c2b817038ae30be610e1bab4846a97dbb6545adba41
 usr/local/sbin/ha-update.previous-d1366b2ad25f886e6e04f45286c27109a0f9a0367012567c2861b2a3311ce052
+usr/local/sbin/ha-update.previous-ebef940549c76d4d769159dc12c22f230eae26975bdeb2f25ed8528e8c014fac
 usr/local/sbin/ha-update.previous-f2d67a583c4c918e9ff0723a33de1ae04d906052f5507f87eb85a12c2ff44c99
 usr/local/sbin/lifeos-ai-ha-wake
 usr/local/sbin/lifeos-ansible-adopt
