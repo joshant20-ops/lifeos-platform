@@ -67,3 +67,19 @@ def test_commit_accounting(tmp_path):
   assert db.execute("select count(*) from relationship_proposal").fetchone()[0]==int(case=="stored")
   assert db.execute("select count(*) from relationship").fetchone()[0]==0
   db.close()
+
+def test_evidence_limits_match_storage(tmp_path):
+ shared=["date:"+str(i) for i in range(9)]+["x"*256,"y"*257]
+ db=core.connect(tmp_path/"evidence.db")
+ def check(refs):
+  return links.validate_proposal(dict(linked=True,relation="supports",confidence=.8,evidence=refs),shared)
+ try:
+  for valid in (shared[:8],shared[9:10]):
+   proposal=check(valid)
+   assert core.propose_relationship(db,"paperless",1,"paperless",2,"supports",.8,proposal["evidence"],"mock")=="REVIEW"
+  for invalid in (shared[:9],shared[10:],[],[None],["invented"]):
+   try: check(invalid)
+   except ValueError as exc: assert str(exc)=="unsupported_evidence"
+   else: raise AssertionError("unsupported proposal reached storage")
+  assert db.execute("select count(*) from relationship").fetchone()[0]==0
+ finally: db.close()

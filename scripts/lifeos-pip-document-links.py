@@ -27,6 +27,7 @@ def candidates(records,limit):
   shared=sorted(features(left)&features(right))
   if shared: ranked.append((left_id,left,right_id,right,shared))
  ranked.sort(key=lambda row:(-len(row[4]),row[0],row[2]));return ranked[:limit]
+MAX_EVIDENCE=8
 def validate_proposal(value,shared):
  required={"linked","relation","evidence","confidence"}
  if not isinstance(value,dict) or set(value)!=required: raise ValueError("invalid_schema")
@@ -36,7 +37,7 @@ def validate_proposal(value,shared):
  if value["linked"]:
   if value["relation"] not in core.ALLOWED_RELATIONS: raise ValueError("invalid_relation")
   evidence=value["evidence"]
-  if not isinstance(evidence,list) or not evidence or any(item not in shared for item in evidence): raise ValueError("unsupported_evidence")
+  if not isinstance(evidence,list) or not 1<=len(evidence)<=MAX_EVIDENCE or any(not isinstance(item,str) or not 1<=len(item)<=256 or item not in shared for item in evidence): raise ValueError("unsupported_evidence")
  elif value["relation"] is not None or value["evidence"]!=[]: raise ValueError("invalid_unlinked")
  return value
 def analyse_pair(left,right,shared,generate):
@@ -44,7 +45,7 @@ def analyse_pair(left,right,shared,generate):
  "Decide whether these two already-extracted document records have a meaningful relationship. "
  "Do not infer a link from broad similarity alone. Return ONLY JSON with exactly: linked (boolean), "
  "relation (one of same_subject, supports, supersedes, related_transaction, same_contract, same_asset, "
- "same_event; or null), evidence (an array containing only values from SHARED_EVIDENCE), confidence "
+ f"same_event; or null), evidence (for a link cite 1 to {MAX_EVIDENCE} strongest exact values from SHARED_EVIDENCE only), confidence "
  "(0.0 to 1.0). If evidence is insufficient return linked=false, relation=null, evidence=[], and a "
  "conservative confidence.\n\nSHARED_EVIDENCE="+json.dumps(shared,sort_keys=True)+"\nDOCUMENT_A="+
  json.dumps(left,sort_keys=True)+"\nDOCUMENT_B="+json.dumps(right,sort_keys=True))
@@ -65,12 +66,13 @@ def main():
  if not 1<=args.limit<=20: raise SystemExit("invalid_limit")
  from governor.ai_broker import generate
  backlog=state.connect(args.backlog_db);relationship_db=core.connect(args.relationship_db)
- pairs=candidates(read_records(backlog),args.limit);reviewed=linked=rejected=invalid=write_errors=0
+ pairs=candidates(read_records(backlog),args.limit);reviewed=linked=rejected=invalid=write_errors=bad_evidence=0
  for left_id,left,right_id,right,shared in pairs:
   try:
    proposal,model=analyse_pair(left,right,shared,generate)
    if not proposal["linked"]: rejected+=1;reviewed+=1;continue
-  except Exception:
+  except Exception as exc:
+   if isinstance(exc,ValueError) and exc.args==("unsupported_evidence",): bad_evidence+=1
    invalid+=1
    if args.commit: core.exception(relationship_db,"document_relationship",f"{left_id}:{right_id}","invalid_local_ai_proposal")
    continue
@@ -82,6 +84,7 @@ def main():
    print("PIP_LINK_STORE_ERROR="+type(exc).__name__)
    continue
   linked+=1;reviewed+=1
+ print(f"PIP_LINK_INVALID_EVIDENCE={bad_evidence}")
  print(f"PIP_LINK_STORE_ERRORS={write_errors}")
  print(f"PIP_LINK_CANDIDATES={len(pairs)}");print(f"PIP_LINK_REVIEWED={reviewed}");print(f"PIP_LINK_PROPOSED={linked}");print(f"PIP_LINK_REJECTED={rejected}");print(f"PIP_LINK_INVALID={invalid}");print(f"PIP_LINK_PERSISTED={'YES' if args.commit and linked and not write_errors else 'NO'}");print("PIP_LINK_PRIVACY=LOCAL_ONLY");print("PIP_LINK_PAPERLESS_WRITEBACK=NONE");print("PIP_LINK_AUTHORITATIVE_MUTATION=NONE")
  return 0 if reviewed>0 and not write_errors else 1
