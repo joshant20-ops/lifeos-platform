@@ -231,23 +231,21 @@ jobs:
           echo "RUNNER_ARCH=$RUNNER_ARCH"
           test "$RUNNER_ARCH" = ARM64
           cd /home/joshan/lifeos-platform
-          git fetch --prune origin main
+          test "$(git symbolic-ref --short HEAD)" = main
+          status="$(git status --porcelain --untracked-files=all --ignore-submodules=none)"
+          test -z "$status"
+          git fetch origin refs/heads/main:refs/remotes/origin/main
+          target="$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')"
+          test "$target" = "$GITHUB_SHA"
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             test "$LIFEOS_OPERATION" != unresolved
             test "$(git rev-parse origin/main)" = "$GITHUB_SHA"
           fi
-          if [[ "$LIFEOS_OPERATION" == deploy-snapshot-exporter || "$LIFEOS_OPERATION" == audit-paperless-runtime ]]; then
-            status="$(git status --porcelain --untracked-files=all)"
-            test -z "$status"
-            test "$(git symbolic-ref --short HEAD)" = main
-            git merge --ff-only --no-overwrite-ignore origin/main
-            status="$(git status --porcelain --untracked-files=all)"
-            test -z "$status"
-          else
-            git reset --hard origin/main
-          fi
-          test -z "$(git status --porcelain)"
-          test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"
+          git merge-base --is-ancestor HEAD "$target"
+          git merge --ff-only --no-overwrite-ignore "$target"
+          status="$(git status --porcelain --untracked-files=all --ignore-submodules=none)"
+          test -z "$status"
+          test "$(git rev-parse HEAD)" = "$target"
           echo "PLATFORM_HEAD=$(git rev-parse HEAD)"
           echo "OPERATION=$LIFEOS_OPERATION"
 
