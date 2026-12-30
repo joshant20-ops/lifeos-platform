@@ -1,0 +1,122 @@
+name: SSD4 dedup preflight (#2164)
+# Temporary, local-only diagnostics associated with recovery issue #2164.
+on:
+  push:
+    branches: [diag/immich-ssd4-readonly-2164]
+    paths: ['.github/workflows/immich-ssd4-dedup-2164.yml']
+permissions: {}
+concurrency:
+  group: lifeos-pi5-control
+  cancel-in-progress: false
+jobs:
+  inspect:
+    runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
+    timeout-minutes: 5
+    steps:
+      - name: Verify link, candidate access, and background execution
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$(hostname -s)" = Docker
+          test "$(id -un)" = joshan
+          mountpoint -q /mnt/synology
+          echo PI_NETWORK
+          nas=$(findmnt -n -o SOURCE --mountpoint /mnt/synology)
+          nic=$(ip route get "${nas%%:*}" | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1);exit}}')
+          test -n "$nic"
+          echo "PI_NAS_LINK_Mbps=$(cat /sys/class/net/"$nic"/speed 2>/dev/null || echo unknown)"
+          echo "PI_NAS_DUPLEX=$(cat /sys/class/net/"$nic"/duplex 2>/dev/null || echo unknown)"
+          echo "USER_LINGER=$(loginctl show-user joshan -p Linger --value 2>/dev/null || true)"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          if systemd-run --user --wait --pipe --collect /usr/bin/true >/dev/null 2>&1; then echo PI_USER_JOB=PASS; else echo PI_USER_JOB=UNAVAILABLE; fi
+          echo "NAS_AVAILABLE_GiB=$(df -BG --output=avail /mnt/synology | tail -1 | xargs)"
+          umask 077
+          W="$HOME/.local/state/ssd4-recovery"
+          mkdir -p "$W"
+          test ! -L "$W"
+          tmp=$(mktemp "$W/candidates.XXXXXX")
+          trap 'rm -f "$tmp"' EXIT
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'cat "$HOME/ssd4-candidates.dat"' > "$tmp"
+          test -s "$tmp"
+          mv "$tmp" "$W/candidates.dat"
+          echo CANDIDATE_TRANSFER=PASS
+          python3 - "$W/candidates.dat" <<'PY'
+          import sys,os,time,stat
+          p=sys.argv[1]
+          raw=open(p,'rb').read()
+          if not raw.endswith(b'\0'): raise SystemExit("CANDIDATE_MANIFEST_TRUNCATED")
+          rows=raw[:-1].split(b'\0')
+          parsed=[]
+          for row in rows:
+              parts=row.split(b'\t',1)
+              if len(parts)==2 and parts[0].isdigit() and parts[1].startswith(b'/mnt/synology/'):
+                  parsed.append((int(parts[0]),parts[1]))
+              elif len(parts)==2 and parts[1].isdigit() and parts[0].startswith(b'/mnt/synology/'):
+                  parsed.append((int(parts[1]),parts[0]))
+          print('CANDIDATE_RECORDS',len(rows),'PARSED',len(parsed),flush=True)
+          if len(parsed)!=len(rows): raise SystemExit('CANDIDATE_FORMAT_UNRECOGNIZED')
+          count=good=0
+          for n,p in parsed[::max(1,len(parsed)//100)]:
+              count+=1
+              try:
+                  st=os.stat(p,follow_symlinks=False)
+                  if stat.S_ISREG(st.st_mode) and st.st_size==n:
+                      with open(p,'rb') as f: f.read(1)
+                      good+=1
+              except OSError: pass
+          print('NAS_SAMPLE_READABLE',good,'OF',count,flush=True)
+          for n,p in parsed:
+              if n>=128*2**20:
+                  try:
+                      t=time.monotonic(); left=128*2**20
+                      with open(p,'rb',buffering=0) as f:
+                          while left:
+                              b=f.read(min(left,4*2**20))
+                              if not b: break
+                              left-=len(b)
+                      print('NAS_LARGE_READ_MiB_s',round((128*2**20-left)/2**20/max(time.monotonic()-t,0.001),2),flush=True)
+                      break
+                  except OSError: continue
+          PY
+          echo TOWER_PREFLIGHT
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          test "$(hostname -s)" = TowerPC
+          test "$(id -un)" = joshan
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          echo "TOWER_USER_LINGER=$(loginctl show-user joshan -p Linger --value 2>/dev/null || true)"
+          if systemd-run --user --wait --pipe --collect /usr/bin/true >/dev/null 2>&1; then echo TOWER_USER_JOB=PASS; else echo TOWER_USER_JOB=UNAVAILABLE; fi
+          for nic in /sys/class/net/*; do
+            if test -e "$nic/device"; then echo "TOWER_LINK_Mbps=$(cat "$nic/speed" 2>/dev/null || echo unknown)"; fi
+          done
+          test "$(lsblk -bdn -o SIZE,RO /dev/sdb | xargs)" = "2048408248320 1"
+          test "$(lsblk -dn -o RO /dev/sdb1 | xargs)" = 1
+          test "$(lsblk -dn -o MODEL /dev/sdb | xargs)" = P3-2TB
+          test "$(lsblk -bdn -o SIZE,RO /dev/nbd0 | xargs)" = "2048407149568 0"
+          test "$(findmnt -n -o SOURCE --mountpoint /mnt/ssd4-repair)" = /dev/loop0
+          if mountpoint -q /mnt/ssd4-verified; then echo OVERLAY_ALREADY_MOUNTED; exit 14; fi
+          sudo -n /usr/bin/qemu-img info -U --output=json /mnt/ssd4-repair/repair.qcow2 | python3 -c 'import json,os,sys;d=json.load(sys.stdin);assert d["format"]=="qcow2";assert os.path.realpath(d["backing-filename"])=="/dev/sdb1";assert d["virtual-size"]==2048407149568;print("OVERLAY_IDENTITY=PASS")'
+          sudo -n /usr/bin/mount -t ext4 -o ro,noload /dev/nbd0 /mnt/ssd4-verified
+          trap 'sudo -n /usr/bin/umount /mnt/ssd4-verified' EXIT
+          findmnt -n --mountpoint /mnt/ssd4-verified
+          python3 - <<'PY'
+          import os,stat
+          raw=open(os.path.expanduser('~/ssd4-candidates.dat'),'rb').read()
+          rows=raw[:-1].split(b'\0')
+          count=good=0
+          for row in rows[::max(1,len(rows)//100)]:
+              count+=1
+              a,b=row.split(b'\t',1)
+              n,p=(int(a),b) if a.isdigit() else (int(b),a)
+              assert p.startswith(b'/mnt/synology/')
+              q=b'/mnt/ssd4-verified/Tailor_1/homes/'+p[len(b'/mnt/synology/'):]
+              try:
+                  st=os.stat(q,follow_symlinks=False)
+                  if stat.S_ISREG(st.st_mode) and st.st_size==n:
+                      with open(q,'rb') as f: f.read(1)
+                      good+=1
+              except OSError: pass
+          print('TOWER_SAMPLE_READABLE',good,'OF',count)
+          PY
+          echo TOWER_PREFLIGHT=PASS
+          REMOTE
