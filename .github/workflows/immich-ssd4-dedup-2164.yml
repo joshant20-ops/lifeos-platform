@@ -20,12 +20,6 @@ jobs:
           test "$(hostname -s)" = Docker
           test "$(id -un)" = joshan
           mountpoint -q /mnt/synology
-          echo PI_NETWORK
-          nas=$(findmnt -n -o SOURCE --mountpoint /mnt/synology)
-          nic=$(ip route get "${nas%%:*}" | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1);exit}}')
-          test -n "$nic"
-          echo "PI_NAS_LINK_Mbps=$(cat /sys/class/net/"$nic"/speed 2>/dev/null || echo unknown)"
-          echo "PI_NAS_DUPLEX=$(cat /sys/class/net/"$nic"/duplex 2>/dev/null || echo unknown)"
           echo "USER_LINGER=$(loginctl show-user joshan -p Linger --value 2>/dev/null || true)"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           if systemd-run --user --wait --pipe --collect /usr/bin/true >/dev/null 2>&1; then echo PI_USER_JOB=PASS; else echo PI_USER_JOB=UNAVAILABLE; fi
@@ -65,18 +59,6 @@ jobs:
                       good+=1
               except OSError: pass
           print('NAS_SAMPLE_READABLE',good,'OF',count,flush=True)
-          for n,p in parsed:
-              if n>=128*2**20:
-                  try:
-                      t=time.monotonic(); left=128*2**20
-                      with open(p,'rb',buffering=0) as f:
-                          while left:
-                              b=f.read(min(left,4*2**20))
-                              if not b: break
-                              left-=len(b)
-                      print('NAS_LARGE_READ_MiB_s',round((128*2**20-left)/2**20/max(time.monotonic()-t,0.001),2),flush=True)
-                      break
-                  except OSError: continue
           PY
           echo TOWER_PREFLIGHT
           ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'REMOTE'
@@ -86,9 +68,6 @@ jobs:
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           echo "TOWER_USER_LINGER=$(loginctl show-user joshan -p Linger --value 2>/dev/null || true)"
           if systemd-run --user --wait --pipe --collect /usr/bin/true >/dev/null 2>&1; then echo TOWER_USER_JOB=PASS; else echo TOWER_USER_JOB=UNAVAILABLE; fi
-          for nic in /sys/class/net/*; do
-            if test -e "$nic/device"; then echo "TOWER_LINK_Mbps=$(cat "$nic/speed" 2>/dev/null || echo unknown)"; fi
-          done
           test "$(lsblk -bdn -o SIZE,RO /dev/sdb | xargs)" = "2048408248320 1"
           test "$(lsblk -dn -o RO /dev/sdb1 | xargs)" = 1
           test "$(lsblk -dn -o MODEL /dev/sdb | xargs)" = P3-2TB
