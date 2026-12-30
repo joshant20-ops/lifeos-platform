@@ -13,33 +13,28 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Verify runner identity and fixed read-only Tower connection
+      - name: Check fixed partition tools and VM disk mappings
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
           test "$(id -un)" = joshan
-          echo PI5_RUNNER_IDENTITY=PASS
-          for unit in ssd4-hash-transfer ssd4-nas-hash-v1 ssd4-nas-inventory-v2 ssd4-nas-transfer-v2; do
-            echo "PI_UNIT=$unit"
-            systemctl show "$unit" -p ActiveState -p SubState -p Result || true
-          done
-          timeout 45s ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'REMOTE'
+          timeout 60s ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'REMOTE'
           set -Eeuo pipefail
           test "$(hostname -s)" = TowerPC
           test "$(id -un)" = joshan
-          echo TOWER_SSH=PASS
-          echo DISK_TOPOLOGY
-          lsblk -b -o NAME,SIZE,RO,TYPE,FSTYPE,MOUNTPOINTS | head -40
-          echo RECOVERY_WORKSPACE
-          findmnt -n --mountpoint /mnt/ssd4-repair || true
-          findmnt -n --mountpoint /mnt/ssd4-verified || true
-          if mountpoint -q /mnt/immich-backup; then
-            df -h /mnt/immich-backup
-          fi
-          for unit in ssd4-compare ssd4-shrink-test ssd4-postshrink-inventory immich-media-recovery; do
-            echo "TOWER_UNIT=$unit"
-            systemctl show "$unit" -p ActiveState -p SubState -p Result || true
+          for tool in sfdisk resize2fs e2fsck dumpe2fs qemu-nbd blockdev qm; do
+            command -v "$tool" || echo "TOOL_NOT_IN_USER_PATH=$tool"
           done
+          echo VM_CONFIG
+          for vm in 100 101; do
+            echo "VM=$vm"
+            sudo -n /usr/sbin/qm status "$vm"
+            sudo -n /usr/sbin/qm config "$vm" | grep -E '^(name|boot|scsi[0-9]+|sata[0-9]+|virtio[0-9]+|ide[0-9]+|unused[0-9]+):' || true
+          done
+          echo OVERLAY_FILESYSTEM
+          test "$(lsblk -dn -o SIZE,RO /dev/nbd0 | xargs)" = "1.9T 0"
+          if mountpoint -q /mnt/ssd4-verified; then exit 12; fi
+          sudo -n /usr/sbin/dumpe2fs -h /dev/nbd0 2>/dev/null | grep -E '^(Filesystem state|Block count|Block size|Free blocks):'
           echo READ_ONLY_DIAGNOSTIC=PASS
           REMOTE
