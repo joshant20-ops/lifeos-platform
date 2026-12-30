@@ -258,6 +258,7 @@ opt/stacks/vaultwarden/backup-20261027-132554/docker-compose.yml
 opt/stacks/vaultwarden/docker-compose.yml
 opt/stacks/zwave/docker-compose.yml
 opt/stacks/zwave-js-ui/docker-compose.yml
+usr/local/bin/immich-recovery-lease
 usr/local/sbin/export-lifeos-job-records
 usr/local/sbin/export-storage-summary
 usr/local/sbin/ha-update

@@ -1,0 +1,29 @@
+#!/bin/bash
+set -euo pipefail
+
+TOPIC=lifeos/tower/lease/immich-recovery
+
+STATUS=$(timeout 15 ssh \
+    -o BatchMode=yes \
+    -o ConnectTimeout=5 \
+    -o StrictHostKeyChecking=yes \
+    joshan@192.168.0.201 \
+    'systemctl show immich-media-recovery.service -p ActiveState -p SubState -p Result') || STATUS="unreachable"
+
+if grep -qx 'ActiveState=active' <<< "$STATUS" &&
+   grep -qx 'SubState=exited' <<< "$STATUS" &&
+   grep -qx 'Result=success' <<< "$STATUS"; then
+
+    STATE=released
+    EXPIRY=$(date +%s)
+else
+    STATE=active
+    EXPIRY=$(($(date +%s) + 604800))
+fi
+
+mosquitto_pub -h 127.0.0.1 -q 1 -r \
+    -t "$TOPIC" \
+    -m "{\"owner\":\"immich-recovery\",\"state\":\"$STATE\",\"expires_at\":$EXPIRY}"
+
+echo "LEASE=$STATE EXPIRY=$EXPIRY"
+echo "$STATUS"
