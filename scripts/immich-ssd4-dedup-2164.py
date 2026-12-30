@@ -56,13 +56,23 @@ def digest(root,rel,size):
     except (OSError,ValueError) as e:
         return ['READ_ERROR',None,None]
 
-def unlink_verified(root,rel,expected):
+def unlink_verified(root,rel,expected,expected_digest):
     fd,name=parent(root,rel)
     try:
-        s=os.stat(name,dir_fd=fd,follow_symlinks=False)
-        if not stat.S_ISREG(s.st_mode) or sig(s)!=expected: return 'SOURCE_CHANGED'
-        os.unlink(name,dir_fd=fd)
-        return 'REMOVED_OVERLAY'
+        f=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=fd)
+        try:
+            s=os.fstat(f)
+            if not stat.S_ISREG(s.st_mode) or sig(s)!=expected: return 'SOURCE_CHANGED'
+            h=hashlib.sha256()
+            while True:
+                b=os.read(f,2*2**20)
+                if not b:break
+                h.update(b)
+            if h.hexdigest()!=expected_digest or sig(os.fstat(f))!=expected: return 'SOURCE_CHANGED'
+            if sig(os.stat(name,dir_fd=fd,follow_symlinks=False))!=expected: return 'SOURCE_CHANGED'
+            os.unlink(name,dir_fd=fd)
+            return 'REMOVED_OVERLAY'
+        finally:os.close(f)
     finally:os.close(fd)
 
 def guard():
@@ -102,7 +112,7 @@ def worker():
                 if status!='OK' or h!=actual:raise ValueError('unverified prune')
                 if shutil.disk_usage('/mnt/ssd4-repair').free<RESERVE:
                     actions[i]='OVERLAY_RESERVE_HOLD';continue
-                try: actions[i]=unlink_verified(SRC,jobs[i][0],stamp)
+                try: actions[i]=unlink_verified(SRC,jobs[i][0],stamp,h)
                 except OSError: actions[i]='MATCH_RETAINED_PERMISSION_OR_IO'
             reply(actions)
 
@@ -232,10 +242,10 @@ def selftest():
         assert digest(r,b'link',5)[0]=='READ_ERROR'
         assert digest(r,b'../a',5)[0]=='READ_ERROR'
         a.write_bytes(b'world')
-        assert unlink_verified(r,b'a',s)=='SOURCE_CHANGED'
+        assert unlink_verified(r,b'a',s,h)=='SOURCE_CHANGED'
         assert a.exists()
         _,h,s=digest(r,b'a',5)
-        assert unlink_verified(r,b'a',s)=='REMOVED_OVERLAY'
+        assert unlink_verified(r,b'a',s,h)=='REMOVED_OVERLAY'
         assert not a.exists()
     print('DEDUP_SELFTEST=PASS')
 
