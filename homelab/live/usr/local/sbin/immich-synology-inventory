@@ -1,0 +1,24 @@
+#!/bin/bash
+set -euo pipefail
+
+SRC=/mnt/synology/Joshan/Photos
+OUT=/var/lib/immich-recovery
+
+exec 9>/run/lock/immich-synology-inventory.lock
+flock -n 9
+
+mountpoint -q /mnt/synology
+test -d "$SRC"
+
+echo "Inventory started: $(date -Is)"
+
+find "$SRC" -xdev \
+    \( -type d -name '@eaDir' -prune \) -o \
+    \( -type f -print0 \) |
+    xargs -0 -r sha1sum > "$OUT/synology-sha1.partial"
+
+mv "$OUT/synology-sha1.partial" \
+   "$OUT/synology-sha1.txt"
+
+wc -l "$OUT/synology-sha1.txt"
+echo "Inventory completed: $(date -Is)"
