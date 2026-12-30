@@ -46,6 +46,40 @@ jobs:
           for f in "$HOME/nas-sizes-v2.dat" "$HOME/nas-snapshot.dat" "$HOME/ssd4-candidates.dat"; do
             if test -r "$f"; then stat -c '%s bytes %n' "$f"; fi
           done
+          echo CROSS_PATH_CANDIDATE_ESTIMATE
+          sudo -n /usr/bin/cat /mnt/ssd4-repair/ssd4-sizes.dat | python3 -c '
+          import sys,os
+          from collections import Counter
+          def records(f):
+              buf=b""
+              while True:
+                  b=f.read(2**20)
+                  if not b:break
+                  rows=(buf+b).split(b"\0")
+                  buf=rows.pop()
+                  for row in rows:
+                      a,p=row.split(b"\t",1)
+                      if not a.isdigit(): a,p=p,a
+                      yield int(a),p
+              if buf: raise ValueError("partial record")
+          h=os.path.expanduser("~")
+          with open(h+"/nas-sizes-v2.dat","rb") as f:
+              sizes={n for n,p in records(f) if p.startswith(b"/mnt/synology/")}
+          with open(h+"/ssd4-candidates.dat","rb") as f:
+              already={p for n,p in records(f)}
+          prefix=b"/mnt/ssd4-verified/Tailor_1/"
+          c=Counter();z=Counter()
+          for n,p in records(sys.stdin.buffer):
+              if not p.startswith(prefix):continue
+              rel=p[len(prefix):]
+              if rel.startswith(b"homes/") and b"/mnt/synology/"+rel[6:] in already:continue
+              if n in sizes:
+                  key=rel.split(b"/",1)[0].decode("ascii","replace")
+                  c[key]+=1;z[key]+=n
+          for key in sorted(c):
+              print("ADDITIONAL_SIZE_CANDIDATES",key,c[key],round(z[key]/2**30,2),"GiB")
+          print("TOTAL_ADDITIONAL_SIZE_CANDIDATES",sum(c.values()),round(sum(z.values())/2**30,2),"GiB")
+          '
           REMOTE
 
 # Readback after warm-up.
