@@ -1,54 +1,43 @@
-name: SSD4 verified duplicate pruning (#2164)
-# Temporary bounded launch from the recovery branch. Retire after launch/readback.
+name: SSD4 dedup progress (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
     paths: ['.github/workflows/immich-ssd4-dedup-2164.yml']
-permissions:
-  contents: read
+permissions: {}
 concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  launch:
+  status:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 5
+    timeout-minutes: 2
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Test and install the bounded comparison worker
+      - name: Check ongoing comparison without stopping it
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
-          test "$(id -un)" = joshan
-          umask 077
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           W="$HOME/.local/state/ssd4-recovery"
-          test -d "$W" && test ! -L "$W"
-          test -s "$W/candidates.dat"
-          test "$(loginctl show-user joshan -p Linger --value)" = yes
-          if systemctl --user is-active --quiet ssd4-dedup-v2; then echo JOB_ALREADY_ACTIVE; exit 2; fi
-          python3 scripts/immich-ssd4-dedup-2164.py selftest
-          bash -n scripts/immich-ssd4-worker-2164.sh
-          install -m 0700 scripts/immich-ssd4-dedup-2164.py "$W/dedup.py"
-          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'umask 077; mkdir -p "$HOME/.local/state/ssd4-recovery"; test ! -L "$HOME/.local/state/ssd4-recovery"; cat > "$HOME/.local/state/ssd4-recovery/dedup.py.tmp" && chmod 700 "$HOME/.local/state/ssd4-recovery/dedup.py.tmp" && mv "$HOME/.local/state/ssd4-recovery/dedup.py.tmp" "$HOME/.local/state/ssd4-recovery/dedup.py"' < scripts/immich-ssd4-dedup-2164.py
-          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'umask 077; cat > "$HOME/.local/state/ssd4-recovery/worker.sh.tmp" && chmod 700 "$HOME/.local/state/ssd4-recovery/worker.sh.tmp" && mv "$HOME/.local/state/ssd4-recovery/worker.sh.tmp" "$HOME/.local/state/ssd4-recovery/worker.sh"' < scripts/immich-ssd4-worker-2164.sh
-          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'python3 "$HOME/.local/state/ssd4-recovery/dedup.py" selftest && bash -n "$HOME/.local/state/ssd4-recovery/worker.sh"'
-          systemd-run --user --unit=ssd4-dedup-v2 --property=Nice=15 --property=CPUQuota=100% --property=MemoryMax=512M --property=RemainAfterExit=yes --property=TimeoutStopSec=90 /usr/bin/python3 "$W/dedup.py" controller
-          for i in $(seq 1 36); do
-            state=$(systemctl --user show ssd4-dedup-v2 -p SubState --value)
-            if test "$state" = failed; then journalctl --user -u ssd4-dedup-v2 -n 15 --no-pager; exit 3; fi
-            if test -s "$W/progress.txt" && grep -Eq '^Files compared: [1-9]' "$W/progress.txt"; then
-              cat "$W/progress.txt"
-              echo LIVE_COMPARISON_VERIFIED=PASS
-              exit 0
-            fi
-            sleep 4
+          systemctl --user show ssd4-dedup-v2 -p ActiveState -p SubState -p Result -p MainPID
+          cat "$W/progress.txt"
+          journalctl --user -u ssd4-dedup-v2 -n 12 --no-pager
+          p=$(systemctl --user show ssd4-dedup-v2 -p MainPID --value)
+          if test "$p" -gt 1; then
+            ps -L -p "$p" -o pid,tid,etime,time,stat,wchan:28
+            cat "/proc/$p/io" | grep -E '^(rchar|read_bytes|syscr):' || true
+          fi
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          test "$(hostname -s)" = TowerPC
+          echo TOWER_OVERLAY
+          findmnt -n --mountpoint /mnt/ssd4-verified || true
+          lsblk -o NAME,RO /dev/sdb
+          df -h /mnt/ssd4-repair
+          echo WORKER_STATUS
+          ps -u joshan -o pid,etime,time,stat,comm | grep -E 'python3|worker.sh' | tail -10 || true
+          echo INVENTORY_AVAILABILITY
+          for f in "$HOME/nas-sizes-v2.dat" "$HOME/nas-snapshot.dat" "$HOME/ssd4-candidates.dat"; do
+            if test -r "$f"; then stat -c '%s bytes %n' "$f"; fi
           done
-          systemctl --user show ssd4-dedup-v2 -p ActiveState -p SubState -p Result
-          cat "$W/progress.txt" || true
-          echo LIVE_FIRST_BATCH_PENDING
-
-# Retry after source rehash safety gate.
+          REMOTE
