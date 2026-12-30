@@ -137,6 +137,7 @@ def controller():
     db.commit()
     # On restart, only finished outcomes are skipped; VERIFIED means prune not acknowledged.
     prior={p:s for p,s in db.execute('SELECT rel,status FROM results')}
+    previous_digest={p:h for p,h in db.execute("SELECT rel,digest FROM results WHERE status='VERIFIED'")}
     pending=[j for j in jobs if prior.get(j[0]) in (None,'VERIFIED')]
     total=len(jobs);total_size=sum(n for p,n in jobs)
     started=time.monotonic();initial=total-len(pending)
@@ -163,6 +164,11 @@ def controller():
     if not pending:progress('COMPLETE');return
     command=['ssh','-T','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ConnectTimeout=8','-o','ServerAliveInterval=15','-o','ServerAliveCountMax=3','joshan@TowerPC.Tailor',
              'exec "$HOME/.local/state/ssd4-recovery/worker.sh"']
+    def nas_mount():
+        out=subprocess.check_output(['findmnt','-rn','-t','nfs,nfs4','-o','SOURCE','--mountpoint','/mnt/synology'],text=True).strip()
+        if not out.endswith(':/volume1/homes') or '\n' in out:raise RuntimeError('Unexpected NAS mount')
+        return out
+    mount_identity=nas_mount()
     proc=subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,bufsize=1)
     def send(obj):
         proc.stdin.write(json.dumps(obj,separators=(',',':'))+'\n');proc.stdin.flush()
@@ -173,7 +179,7 @@ def controller():
     try:
         with cf.ThreadPoolExecutor(max_workers=WORKERS) as pool:
             for offset in range(0,len(pending),BATCH):
-                if subprocess.run(['mountpoint','-q','/mnt/synology']).returncode:raise RuntimeError('NAS mount lost')
+                if nas_mount()!=mount_identity:raise RuntimeError('NAS mount changed')
                 batch=pending[offset:offset+BATCH]
                 send({'op':'hash','jobs':[[enc(p),n] for p,n in batch]})
                 nh=list(pool.map(lambda j:digest(NAS,*j),batch))
@@ -182,7 +188,8 @@ def controller():
                 matches=[]
                 for i,((rel,n),a,b) in enumerate(zip(batch,nh,th)):
                     if a[0]!='OK':status='NAS_'+a[0]
-                    elif b[0]!='OK':status='SSD_'+b[0]
+                    elif b[0]!='OK':
+                        status=('MATCH_RETAINED_PRUNE_ACK_UNKNOWN' if prior.get(rel)=='VERIFIED' and a[1]==previous_digest.get(rel) else 'SSD_'+b[0])
                     elif a[1]!=b[1]:status='HASH_MISMATCH'
                     else:
                         status='VERIFIED';matches.append([i,a[1]])
