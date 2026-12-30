@@ -21,6 +21,12 @@ jobs:
           W="$HOME/.local/state/ssd4-recovery"
           systemctl --user show ssd4-dedup-v2 -p ActiveState -p SubState -p Result -p MainPID
           cat "$W/progress.txt"
+          python3 - "$W/candidates.dat" <<'PY'
+          import sys
+          with open(sys.argv[1],"rb") as f: rows=f.read().split(b"\0")[:128]
+          size=sum(int(r.split(b"\t",1)[0]) for r in rows)
+          print("FIRST_BATCH_BYTES",size)
+          PY
           journalctl --user -u ssd4-dedup-v2 -n 12 --no-pager
           p=$(systemctl --user show ssd4-dedup-v2 -p MainPID --value)
           if test "$p" -gt 1; then
@@ -41,3 +47,5 @@ jobs:
             if test -r "$f"; then stat -c '%s bytes %n' "$f"; fi
           done
           REMOTE
+
+# Readback after warm-up.
