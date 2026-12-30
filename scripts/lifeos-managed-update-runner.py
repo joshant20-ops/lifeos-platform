@@ -25,6 +25,9 @@ ROOT = Path("/mnt/docker-data/predbat/config")
 STATE = Path("/var/lib/homelab-ha-update")
 LAUNCHER = Path("/usr/local/sbin/ha-update")
 LAUNCHER_SHA = "1cd1d51fc1e5717879a7a0d5273d3c26c740478f3c1dda35aaa21700fde694f4"
+# Coordinated Core updater upgrade: accept only the two exact reviewed archives.
+LAUNCHER_SHAS = frozenset((LAUNCHER_SHA,
+    "0557ca726fcdcf5c5d0bf461ca0231230d360926f164dd3c7878eb6e5925d7b3"))
 REPO = "/mnt/synology-backups/restic/lifeos-pi5"
 PASSWORD_FILE = "/etc/lifeos/restic-password"
 JOURNAL = STATE / "managed-predbat-attempt.json"
@@ -68,7 +71,7 @@ def root_file(path,mode=None):
 def host_context():
     root_file(LAUNCHER)
     root_file(STATE/"controls.json",0o600)
-    require(digest(read_regular(LAUNCHER)[0])==LAUNCHER_SHA,"Review changed HA launcher first")
+    require(digest(read_regular(LAUNCHER)[0]) in LAUNCHER_SHAS,"Review changed HA launcher first")
     sys.path.insert(0,str(LAUNCHER))
     module=types.ModuleType("reviewed_ha_host")
     exec(zipimport.zipimporter(str(LAUNCHER)).get_code("__main__"),module.__dict__)
