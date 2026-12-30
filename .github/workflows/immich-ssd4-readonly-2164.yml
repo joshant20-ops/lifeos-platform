@@ -1,0 +1,45 @@
+name: SSD4 recovery read-only diagnostic (#2164)
+# Temporary diagnostic; retire after issue #2164 records terminal evidence.
+on:
+  push:
+    branches: [diag/immich-ssd4-readonly-2164]
+    paths: ['.github/workflows/immich-ssd4-readonly-2164.yml']
+permissions: {}
+concurrency:
+  group: lifeos-pi5-control
+  cancel-in-progress: false
+jobs:
+  inspect:
+    runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
+    timeout-minutes: 3
+    steps:
+      - name: Verify runner identity and fixed read-only Tower connection
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$(hostname -s)" = Docker
+          test "$(id -un)" = joshan
+          echo PI5_RUNNER_IDENTITY=PASS
+          for unit in ssd4-hash-transfer ssd4-nas-hash-v1 ssd4-nas-inventory-v2 ssd4-nas-transfer-v2; do
+            echo "PI_UNIT=$unit"
+            systemctl show "$unit" -p ActiveState -p SubState -p Result || true
+          done
+          timeout 45s ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          test "$(hostname -s)" = TowerPC
+          test "$(id -un)" = joshan
+          echo TOWER_SSH=PASS
+          echo DISK_TOPOLOGY
+          lsblk -b -o NAME,SIZE,RO,TYPE,FSTYPE,MOUNTPOINTS | head -40
+          echo RECOVERY_WORKSPACE
+          findmnt -n --mountpoint /mnt/ssd4-repair || true
+          findmnt -n --mountpoint /mnt/ssd4-verified || true
+          if mountpoint -q /mnt/immich-backup; then
+            df -h /mnt/immich-backup
+          fi
+          for unit in ssd4-compare ssd4-shrink-test ssd4-postshrink-inventory immich-media-recovery; do
+            echo "TOWER_UNIT=$unit"
+            systemctl show "$unit" -p ActiveState -p SubState -p Result || true
+          done
+          echo READ_ONLY_DIAGNOSTIC=PASS
+          REMOTE
