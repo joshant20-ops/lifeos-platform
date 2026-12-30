@@ -814,10 +814,21 @@ def publish_health(db):
 def prune(db,now):
     cutoff=now-RETENTION_SECONDS
 
+    # Enumerate every non-null metric via the existing lookup index, including new metrics.
+    # The strict cutoff and transaction for all three tables stay unchanged.
+    started=time.monotonic()
     db.execute(
-        "DELETE FROM forecast_snapshots WHERE target_at<?",
+        """WITH RECURSIVE keys(m) AS (
+    SELECT min(metric) FROM forecast_snapshots
+    UNION ALL
+    SELECT (SELECT min(metric) FROM forecast_snapshots WHERE metric > keys.m)
+    FROM keys WHERE m IS NOT NULL
+)
+DELETE FROM forecast_snapshots
+WHERE metric IN (SELECT m FROM keys WHERE m IS NOT NULL) AND target_at < ?""",
         (cutoff,)
     )
+    prune_ms=int((time.monotonic()-started)*1000)
 
     db.execute(
         "DELETE FROM actual_samples WHERE target_at<?",
@@ -830,6 +841,7 @@ def prune(db,now):
     )
 
     db.commit()
+    log(f"PI04_SEEK_MS={prune_ms}")
 
 
 def main():
