@@ -1,0 +1,43 @@
+#!/bin/bash
+
+echo "===== NAS HASHING ====="
+cat /var/lib/immich-recovery/hash-progress.txt
+
+echo
+echo "===== TOWER COMPARISON ====="
+
+sudo -u joshan ssh \
+-o BatchMode=yes \
+-o ConnectTimeout=5 \
+-o StrictHostKeyChecking=yes \
+joshan@192.168.0.201 \
+'sudo -n python3 -' <<'PY'
+import sqlite3
+
+try:
+    db = sqlite3.connect(
+        'file:/mnt/ssd4-repair/duplicate-manifest.sqlite?mode=ro',
+        uri=True, timeout=5
+    )
+
+    rows = db.execute(
+        'SELECT status,count(*),sum(size) '
+        'FROM results GROUP BY status'
+    ).fetchall()
+
+    matched = checked = 0
+
+    for status,n,size in rows:
+        print(f'{status}: {n:,} files / {size/2**30:.3f} GiB')
+        checked += n
+        if status == 'MATCH':
+            matched = size
+
+    print(f'Compared: {checked:,}/344,935')
+    print(f'Confirmed duplicates: {matched/2**30:.3f} GiB')
+    print(f'Potential remaining: {603.53-matched/2**30:.3f} GiB')
+    print('Deleted: 0 GiB')
+
+except sqlite3.OperationalError as e:
+    print('Database temporarily unavailable:', e)
+PY

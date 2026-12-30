@@ -1,0 +1,40 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+W=/var/lib/immich-recovery
+
+while true; do
+    python3 - <<'PY'
+from pathlib import Path
+
+w = Path('/var/lib/immich-recovery')
+p = w/'candidate-sha256.dat'
+if not p.exists():
+    p = w/'candidate-sha256.partial'
+
+if p.exists():
+    data = p.read_bytes()
+    data = data[:data.rfind(b'\0')+1]
+    (w/'hash-transfer.dat').write_bytes(data)
+    print('Checksums available:', data.count(b'\0'))
+PY
+
+    if [ -s "$W/hash-transfer.dat" ]; then
+        sudo -u joshan ssh \
+          -o BatchMode=yes \
+          -o ConnectTimeout=10 \
+          -o StrictHostKeyChecking=yes \
+          joshan@192.168.0.201 \
+          'umask 077; cat > ~/ssd4-hashes.tmp &&
+           mv ~/ssd4-hashes.tmp ~/ssd4-hashes.dat' \
+          < "$W/hash-transfer.dat"
+    fi
+
+    if [ -f "$W/candidate-sha256.dat" ]; then
+        echo "TRANSFER COMPLETE"
+        exit 0
+    fi
+
+    sleep 60
+done
