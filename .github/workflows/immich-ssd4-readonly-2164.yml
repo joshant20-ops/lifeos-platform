@@ -13,28 +13,26 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Check fixed partition tools and VM disk mappings
+      - name: Find independent backup capacity and verify partition tools
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
           test "$(id -un)" = joshan
-          timeout 60s ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'REMOTE'
+          echo PI_BACKUP_CAPACITY
+          df -h / /mnt/docker-data /mnt/synology /mnt/synology-backups
+          timeout 45s ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'REMOTE'
           set -Eeuo pipefail
           test "$(hostname -s)" = TowerPC
           test "$(id -un)" = joshan
-          for tool in sfdisk resize2fs e2fsck dumpe2fs qemu-nbd blockdev qm; do
-            command -v "$tool" || echo "TOOL_NOT_IN_USER_PATH=$tool"
+          for tool in sfdisk resize2fs e2fsck dumpe2fs blockdev; do
+            if test -x "/usr/sbin/$tool"; then echo "TOOL_PRESENT=$tool"; else echo "TOOL_MISSING=$tool"; fi
           done
-          echo VM_CONFIG
-          for vm in 100 101; do
-            echo "VM=$vm"
-            sudo -n /usr/sbin/qm status "$vm"
-            sudo -n /usr/sbin/qm config "$vm" | grep -E '^(name|boot|scsi[0-9]+|sata[0-9]+|virtio[0-9]+|ide[0-9]+|unused[0-9]+):' || true
-          done
-          echo OVERLAY_FILESYSTEM
-          test "$(lsblk -dn -o SIZE,RO /dev/nbd0 | xargs)" = "1.9T 0"
-          if mountpoint -q /mnt/ssd4-verified; then exit 12; fi
-          sudo -n /usr/sbin/dumpe2fs -h /dev/nbd0 2>/dev/null | grep -E '^(Filesystem state|Block count|Block size|Free blocks):'
+          echo TOWER_BACKUP_CAPACITY
+          df -h / /mnt/immich-backup
+          echo PHYSICAL_PARTITION_TABLE
+          test "$(lsblk -bdn -o SIZE,RO /dev/sdb | xargs)" = "2048408248320 1"
+          test "$(lsblk -dn -o MODEL /dev/sdb | xargs)" = P3-2TB
+          sudo -n /usr/sbin/sfdisk --dump /dev/sdb
           echo READ_ONLY_DIAGNOSTIC=PASS
           REMOTE
