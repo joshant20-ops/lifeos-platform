@@ -50,3 +50,5 @@ jobs:
           systemctl --user show ssd4-dedup-v2 -p ActiveState -p SubState -p Result
           cat "$W/progress.txt" || true
           echo LIVE_FIRST_BATCH_PENDING
+
+# Retry after source rehash safety gate.
