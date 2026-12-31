@@ -1,4 +1,4 @@
-name: SSD4 residual backup status (#2164)
+name: SSD4 stop recovery for new SSD (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,46 +8,104 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  status:
+  stop:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 2
+    timeout-minutes: 3
     steps:
-      - name: Verify progress without changing the backup
+      - name: Stop only residual backup processes and preserve recovery state
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           W="$HOME/.local/state/ssd4-recovery"
-          systemctl --user show ssd4-residual-backup -p SubState -p Result -p MainPID
-          grep -E '^(ARCHIVE_VERIFIED|SELECTED_BACKUP_COMPLETE|BACKUP_STOPPED)=' "$W/residual-ssh.log" | tail -8 || true
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'REMOTE'
+          SSH=(ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor)
+          "${SSH[@]}" 'bash -s' <<'REMOTE'
           set -Eeuo pipefail
-          echo SOURCE_PROTECTION
+          test "$(hostname -s)" = TowerPC
           test "$(cat /sys/class/block/sdb/ro)" = 1
           test "$(cat /sys/class/block/sdb1/ro)" = 1
-          echo PHYSICAL_READ_ONLY=YES
-          findmnt -n -o SOURCE,OPTIONS --mountpoint /mnt/ssd4-verified || true
-          df -h /mnt/immich-backup /mnt/ssd4-repair
-          W="$HOME/.local/state/ssd4-recovery"
-          cat "$W/residual-progress.txt" 2>/dev/null || true
+          python3 - <<'PY'
+          import os,signal,time
+          from pathlib import Path
+          target=os.fsencode(str(Path.home()/'.local/state/ssd4-recovery/residual-backup.py'))
+          def procs():
+              result={}
+              for p in Path('/proc').iterdir():
+                  if not p.name.isdigit():continue
+                  try:
+                      if p.stat().st_uid!=os.getuid():continue
+                      args=(p/'cmdline').read_bytes().split(b'\0')
+                      status=(p/'status').read_text()
+                      ppid=int(next(l.split()[1] for l in status.splitlines() if l.startswith('PPid:')))
+                      result[int(p.name)]=(ppid,args)
+                  except (OSError,StopIteration,ValueError):continue
+              return result
+          for attempt in range(12):
+              ps=procs()
+              roots={pid for pid,(parent,args) in ps.items() if len(args)>=3 and args[1]==target and args[2]==b'run'}
+              if not roots:
+                  print('BACKUP_PROCESS_STOPPED=YES');break
+              descendants=set(roots)
+              while True:
+                  extra={pid for pid,(parent,args) in ps.items() if parent in descendants}-descendants
+                  if not extra:break
+                  descendants.update(extra)
+              # Terminate only exact backup descendants, not QEMU, other VMs, or services.
+              for pid in sorted(descendants-roots):
+                  try:os.kill(pid,signal.SIGTERM)
+                  except ProcessLookupError:pass
+              # Allow child failure to propagate through archive cleanup.
+              time.sleep(2)
+              for pid in roots:
+                  ps2=procs()
+                  if pid in ps2 and target in ps2[pid][1]:
+                      try:os.kill(pid,signal.SIGTERM)
+                      except ProcessLookupError:pass
+              time.sleep(2)
+          else:raise RuntimeError('Backup did not exit')
+          PY
+          # The worker's EXIT trap normally unmounts; use the identical fixed unmount if necessary.
+          for n in $(seq 1 10); do
+            if ! mountpoint -q /mnt/ssd4-verified; then break; fi
+            sleep 1
+          done
+          if mountpoint -q /mnt/ssd4-verified; then
+            test "$(findmnt -n -o SOURCE --mountpoint /mnt/ssd4-verified)" = /dev/nbd0
+            sudo -n /usr/bin/umount /mnt/ssd4-verified
+          fi
+          ! mountpoint -q /mnt/ssd4-verified
+          echo OVERLAY_UNMOUNTED=YES
+          sync
           python3 - <<'PY'
           from pathlib import Path
-          import json,os
+          import json
           w=Path.home()/'.local/state/ssd4-recovery'
           p=w/'residual-plan.json'
           if p.exists():
               groups=json.loads(p.read_text())
               verified=[g for g in groups if g['state']=='VERIFIED']
-              print('PLANNED_ARCHIVES',len(groups),'PLANNED_GIB',round(sum(g['logical'] for g in groups)/2**30,3))
               print('VERIFIED_ARCHIVES',len(verified),'VERIFIED_GIB',round(sum(g['logical'] for g in verified)/2**30,3))
-              print('VERIFIED_FILES_PRESENT',sum((Path('/mnt/immich-backup/SSD4-Residual-20261231')/g['archive']).is_file() and (Path('/mnt/immich-backup/SSD4-Residual-20261231')/g['archive']).stat().st_size==g['stored'] for g in verified))
+              print('INCOMPLETE_ARCHIVES',sum(g['state']=='WRITING' for g in groups))
           PY
+          echo VIRTUAL_MACHINE_STATUS
+          sudo -n /usr/sbin/qm status 100
+          sudo -n /usr/sbin/qm status 101
+          sudo -n /usr/sbin/qm status 102 || true
+          echo SHUTDOWN_CAPABILITY
+          for c in /usr/sbin/poweroff /usr/sbin/shutdown; do
+            if test -x "$c" && sudo -n -l "$c" >/dev/null 2>&1; then echo "AUTHORIZED $c"; fi
+          done
+          if sudo -n -l /usr/bin/systemctl poweroff >/dev/null 2>&1; then echo SYSTEMCTL_POWEROFF_AUTHORIZED=YES; fi
+          if sudo -n -l /usr/sbin/qm shutdown 102 >/dev/null 2>&1; then echo VM102_SHUTDOWN_AUTHORIZED=YES; fi
+          if sudo -n -l /usr/bin/qemu-nbd --disconnect /dev/nbd0 >/dev/null 2>&1; then echo NBD_DISCONNECT_AUTHORIZED=YES; fi
+          if sudo -n -l /usr/bin/umount /mnt/ssd4-repair >/dev/null 2>&1; then echo OVERLAY_WORKSPACE_UNMOUNT_AUTHORIZED=YES; fi
+          if sudo -n -l /usr/bin/umount /mnt/immich-backup >/dev/null 2>&1; then echo HDD_UNMOUNT_AUTHORIZED=YES; fi
           REMOTE
-          # Preserve the private verified archive manifest on Pi5 as well.
+          systemctl --user stop ssd4-residual-backup
+          systemctl --user show ssd4-residual-backup -p SubState -p Result -p MainPID
           umask 077
-          if ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'test -s "$HOME/.local/state/ssd4-recovery/residual-plan.json" && cat "$HOME/.local/state/ssd4-recovery/residual-plan.json"' > "$W/residual-plan.snapshot"; then
-            python3 -m json.tool "$W/residual-plan.snapshot" >/dev/null
-            mv "$W/residual-plan.snapshot" "$W/residual-plan-tower.json"
-            echo PRIVATE_MANIFEST_REPLICATED=YES
-          fi
+          "${SSH[@]}" 'cat "$HOME/.local/state/ssd4-recovery/residual-plan.json"' > "$W/residual-plan.snapshot"
+          python3 -m json.tool "$W/residual-plan.snapshot" >/dev/null
+          mv "$W/residual-plan.snapshot" "$W/residual-plan-tower.json"
+          echo PRIVATE_MANIFEST_REPLICATED=YES
