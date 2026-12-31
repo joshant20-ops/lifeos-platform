@@ -1,0 +1,37 @@
+name: SSD1 USB discovery (#2164)
+on:
+  push:
+    branches: [diag/immich-ssd4-readonly-2164]
+    paths: ['.github/workflows/immich-ssd1-usb-recovery-2164.yml']
+permissions: {}
+concurrency:
+  group: lifeos-pi5-control
+  cancel-in-progress: false
+jobs:
+  inspect:
+    runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
+    timeout-minutes: 2
+    steps:
+      - name: Identify USB disk without importing or writing
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$(hostname -s)" = Docker
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          systemctl --user show ssd3-qualification -p SubState -p Result
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          test "$(hostname -s)" = TowerPC
+          echo PHYSICAL_DISKS
+          lsblk -d -e 7,11,43 -o NAME,SIZE,MODEL,SERIAL,TRAN,RO
+          echo DISK_LAYOUT
+          lsblk -e 7,11,43 -o NAME,SIZE,FSTYPE,LABEL,RO,MOUNTPOINTS
+          echo USB_DEVICE_LINKS
+          find /dev/disk/by-id -maxdepth 1 -type l -name 'usb-*' -printf '%f -> %l\n'
+          echo EXISTING_RECOVERY
+          systemctl show immich-media-recovery.service -p ActiveState -p SubState -p Result -p ExecStart
+          findmnt -n --mountpoint /mnt/immich-backup || true
+          sudo -n /usr/sbin/zpool list || true
+          echo KERNEL_USB_ACTIVITY
+          sudo -n /usr/bin/dmesg -T | grep -Ei 'usb [0-9]|uas|scsi host|\[sd[a-z]+\]|I/O error' | tail -20 || true
+          REMOTE
