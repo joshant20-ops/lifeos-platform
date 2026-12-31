@@ -93,3 +93,5 @@ jobs:
 # Status readback 2026-12-31 05:10 UTC.
 
 # Read-only recovery status 2026-12-31 09:10 UTC
+
+# Operator reports completed; verify actual state 2026-12-31.
