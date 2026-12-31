@@ -33,5 +33,9 @@ jobs:
           echo BACKUP_MOUNT
           findmnt -n --mountpoint /mnt/immich-backup || true
           echo POOL_STATUS
-          sudo -n /usr/sbin/zpool list
+          if ! pgrep -x zpool >/dev/null && ! pgrep -x zdb >/dev/null; then timeout 10 sudo -n /usr/sbin/zpool list; else echo 'Existing ZFS worker: no new ZFS command'; fi
+          echo SSD1_ALIASES
+          ls -l /dev/disk/by-id/ata-SSD_4TB_001564* 2>/dev/null || true
+          echo USB_TOPOLOGY
+          lsusb -t
           REMOTE
