@@ -10,36 +10,42 @@ concurrency:
 jobs:
   inspect:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 2
+    timeout-minutes: 4
     steps:
-      - name: Inspect SSD1 disappearance and recovery stop
+      - name: Safely retire disconnected read-only recovery pool
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           systemctl --user show ssd3-qualification -p SubState -p Result
-          systemctl --user show ssd1-recovery-space-guard.service -p ActiveState -p SubState -p Result
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'CHECK'
           set -Eeuo pipefail
           test "$(hostname -s)" = TowerPC
-          echo "DISKS"
-          lsblk -d -e 7,11,43 -o NAME,SIZE,MODEL,SERIAL,TRAN,RO
-          echo "USB_TOPOLOGY"
-          lsusb -t
-          echo "SSD1_ALIASES"
-          ls -l /dev/disk/by-id/ata-SSD_4TB_001564* /dev/disk/by-id/usb-JMicron_Tech_DD5641988389C* 2>/dev/null || true
-          echo "RECOVERY_STATE"
-          systemctl show immich-media-recovery.service -p ActiveState -p SubState -p Result -p MainPID -p ExecMainStatus
-          ps -eo pid,stat,comm | grep -E 'rsync|zpool|zdb|immich-media|badblocks' || true
-          echo "MOUNTS"
-          findmnt -rn -t zfs -o SOURCE,TARGET,OPTIONS || true
-          findmnt -n --mountpoint /mnt/immich-backup || true
+          test ! -b /dev/disk/by-id/ata-SSD_4TB_001564
+          test "$(systemctl show immich-media-recovery.service -p MainPID --value)" = 0
+          ! pgrep -x rsync
+          ! pgrep -x zpool
+          test "$(sudo -n /usr/sbin/qm status 100)" = "status: stopped"
+          test "$(sudo -n /usr/sbin/qm status 101)" = "status: stopped"
+          B=/dev/disk/by-id/ata-WDC_WD1005FBYZ-01YCBB2_WD-WMC6M0H9UJ18-part1
+          test "$(findmnt -n -o SOURCE -M /mnt/immich-backup)" = "$(readlink -f "$B")"
+          echo "FLUSH_BACKUP_HDD"
+          sync -f /mnt/immich-backup
+          echo "BACKUP_SIZE"
+          du -sh /mnt/immich-backup/Immich-Media-Recovery 2>/dev/null || true
           df -h /mnt/immich-backup
-          echo "POOL"
-          if ! pgrep -x zpool >/dev/null && ! pgrep -x zdb >/dev/null; then
-            timeout --kill-after=3s 10s sudo -n /usr/sbin/zpool status MediaPool || true
+          echo "POOL_PROTECTION"
+          test "$(timeout 15 sudo -n /usr/sbin/zpool get -H -o value readonly MediaPool)" = on
+          echo "UNMOUNT_RECOVERY"
+          if mountpoint -q /mnt/recovery/MediaPool/Immich; then
+            test "$(findmnt -n -o SOURCE -M /mnt/recovery/MediaPool/Immich)" = MediaPool/Immich
+            timeout --kill-after=5s 45s sudo -n /usr/sbin/zfs unmount MediaPool/Immich
           fi
-          echo "KERNEL_USB_EVENTS"
-          sudo -n /usr/bin/dmesg -T | grep -Ei 'usb 3-5|sdd|uas|I/O error|device offline|offline device|reset SuperSpeed' | tail -45 || true
+          echo "EXPORT_RECOVERY_POOL"
+          timeout --kill-after=5s 60s sudo -n /usr/sbin/zpool export MediaPool
+          echo "VERIFY"
+          sudo -n /usr/sbin/zpool list
+          findmnt -rn -t zfs -o SOURCE,TARGET || true
+          systemctl show immich-media-recovery.service -p MainPID -p SubState -p Result
           CHECK
