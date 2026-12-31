@@ -1,4 +1,4 @@
-name: SSD4 mismatch preflight (#2164)
+name: SSD4 archive mismatches (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,34 +8,189 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  status:
+  archive:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 2
+    timeout-minutes: 3
     steps:
-      - name: Read-only mismatch and capacity check
+      - name: Verify all fifteen NAS copies before pruning only the overlay
         shell: bash
         run: |
           set -Eeuo pipefail
+          umask 077
           test "$(hostname -s)" = Docker
+          test "$(id -un)" = joshan
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          systemctl --user show ssd4-dedup-v2 -p SubState -p Result
-          systemctl --user show ssd4-cross-v1 -p SubState -p Result || true
-          cat "$HOME/.local/state/ssd4-recovery/progress.txt"
-          findmnt -n --mountpoint /mnt/synology
-          df -h /mnt/synology
-          python3 - <<'PY'
-          from pathlib import Path
-          import sqlite3,os
-          p=Path.home()/'.local/state/ssd4-recovery/dedup-v2.sqlite'
-          db=sqlite3.connect(p.as_uri()+'?mode=ro',uri=True)
-          rows=db.execute("SELECT rel,size FROM results WHERE status='HASH_MISMATCH'").fetchall()
-          mine=[(p,n) for p,n in rows if p.startswith(b'Joshan/')]
-          print('MISMATCH_TOTAL',len(rows),sum(n for p,n in rows))
-          print('JOSHAN_MISMATCH',len(mine),sum(n for p,n in mine))
-          print('OTHER_HOME_MISMATCH',len(rows)-len(mine),sum(n for p,n in rows)-sum(n for p,n in mine))
-          print('JOSHAN_HOME_WRITABLE',os.access('/mnt/synology/Joshan',os.W_OK))
-          dest=Path('/mnt/synology/Joshan/duplicates')
-          print('DUPLICATES_EXISTS',dest.exists())
-          if dest.exists():print('DUPLICATES_WRITABLE',dest.is_dir() and not dest.is_symlink() and os.access(dest,os.W_OK))
-          PY
-          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'lsblk -o NAME,RO /dev/sdb; findmnt -n --mountpoint /mnt/ssd4-verified || true; df -h /mnt/ssd4-repair /mnt/immich-backup'
+          test "$(systemctl --user show ssd4-dedup-v2 -p SubState --value)" = exited
+          ! systemctl --user is-active --quiet ssd4-cross-v1
+          W="$HOME/.local/state/ssd4-recovery"
+          cat > "$W/archive.py" <<'ARCHIVE_PY'
+          #!/usr/bin/env python3
+          """Archive only the 15 first-pass mismatches in Joshan's NAS home (#2164)."""
+          import fcntl, hashlib, json, os, sqlite3, stat, subprocess, sys, tempfile
+          import dedup as d
+          
+          DEST=b'Joshan/duplicates/'
+          LIMIT=150
+          
+          def validate(jobs):
+              if len(jobs)!=15 or sum(n for p,n in jobs)!=LIMIT or len({p for p,n in jobs})!=15:
+                  raise ValueError('unexpected mismatch manifest')
+              for p,n in jobs:
+                  d.parts(p)
+                  if not p.startswith(b'Joshan/') or n<0 or n>LIMIT:raise ValueError('unexpected scope')
+          
+          def read_small(p,n):
+              fd,name=d.parent(d.SRC,p)
+              try:
+                  f=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
+                  try:
+                      s=os.fstat(f)
+                      if not stat.S_ISREG(s.st_mode) or s.st_size!=n:raise ValueError('source changed')
+                      data=os.read(f,n+1)
+                      if len(data)!=n or d.sig(os.fstat(f))!=d.sig(s) or d.sig(os.stat(name,dir_fd=fd,follow_symlinks=False))!=d.sig(s):
+                          raise ValueError('source changed during read')
+                      return data,d.sig(s)
+                  finally:os.close(f)
+              finally:os.close(fd)
+          
+          def mkdir_parent(root,rel):
+              parts=d.parts(rel)
+              flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
+              fd=os.open(root,flags)
+              try:
+                  for p in parts[:-1]:
+                      try:os.mkdir(p,0o700,dir_fd=fd)
+                      except FileExistsError:pass
+                      nxt=os.open(p,flags,dir_fd=fd)
+                      os.close(fd);fd=nxt
+                  return fd,parts[-1]
+              except BaseException:
+                  os.close(fd);raise
+          
+          def put(root,rel,data):
+              h=hashlib.sha256(data).hexdigest()
+              fd,name=mkdir_parent(root,rel)
+              try:
+                  try:
+                      f=os.open(name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600,dir_fd=fd)
+                  except FileExistsError:
+                      if d.digest(root,rel,len(data))[:2]!=['OK',h]:raise ValueError('destination conflict')
+                  else:
+                      with os.fdopen(f,'wb') as f:
+                          f.write(data);f.flush();os.fsync(f.fileno())
+                      os.fsync(fd)
+              finally:os.close(fd)
+              if d.digest(root,rel,len(data))[:2]!=['OK',h]:raise ValueError('destination verification failed')
+              return h
+          
+          def worker():
+              d.guard()
+              jobs=[(d.dec(p),int(n)) for p,n in json.loads(sys.stdin.readline())]
+              validate(jobs)
+              results=[read_small(p,n) for p,n in jobs]
+              d.reply([d.enc(data) for data,s in results])
+              hashes=json.loads(sys.stdin.readline())
+              if hashes!=[hashlib.sha256(b).hexdigest() for b,s in results]:raise ValueError('invalid verification')
+              d.guard()
+              if d.shutil.disk_usage('/mnt/ssd4-repair').free<d.RESERVE:raise RuntimeError('overlay reserve')
+              outcomes=[]
+              for (p,n),(b,s),h in zip(jobs,results,hashes):
+                  outcomes.append(d.unlink_verified(d.SRC,p,s,h))
+              d.reply(outcomes)
+          
+          def controller():
+              os.umask(0o077)
+              lock=open(d.W/'job.lock','a');fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+              old=sqlite3.connect((d.W/'dedup-v2.sqlite').as_uri()+'?mode=ro',uri=True)
+              jobs=old.execute("SELECT rel,size FROM results WHERE status='HASH_MISMATCH' ORDER BY rel").fetchall()
+              validate(jobs)
+              mount=subprocess.check_output(['findmnt','-rn','-t','nfs,nfs4','-o','SOURCE','--mountpoint','/mnt/synology'],text=True).strip()
+              if mount!='192.168.0.202:/volume1/homes':raise RuntimeError('NAS mount mismatch')
+              if d.shutil.disk_usage('/mnt/synology').free<45*2**30:raise RuntimeError('NAS reserve')
+              db=sqlite3.connect(d.W/'mismatch-archive.sqlite')
+              db.execute('PRAGMA synchronous=FULL')
+              db.execute('CREATE TABLE IF NOT EXISTS archive(source BLOB PRIMARY KEY,destination BLOB,size INTEGER,digest TEXT,status TEXT)')
+              db.commit()
+              existing=db.execute('SELECT count(*) FROM archive').fetchone()[0]
+              if existing:raise RuntimeError('Prior archive evidence exists; inspect before retry')
+              ssh=['ssh','-T','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ConnectTimeout=8','joshan@TowerPC.Tailor','exec "$HOME/.local/state/ssd4-recovery/archive-worker.sh"']
+              proc=subprocess.Popen(ssh,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,bufsize=1)
+              def send(x):proc.stdin.write(json.dumps(x)+'\n');proc.stdin.flush()
+              def recv():
+                  s=proc.stdout.readline()
+                  if not s:raise RuntimeError('worker disconnected')
+                  return json.loads(s)
+              try:
+                  send([[d.enc(p),n] for p,n in jobs])
+                  data=[d.dec(x) for x in recv()]
+                  if len(data)!=len(jobs) or any(len(b)!=n for b,(p,n) in zip(data,jobs)):raise ValueError('size mismatch')
+                  digests=[]
+                  for (p,n),b in zip(jobs,data):
+                      dest=DEST+p[len(b'Joshan/'):]
+                      h=put(d.NAS,dest,b)
+                      db.execute('INSERT INTO archive VALUES(?,?,?,?,?)',(p,dest,n,h,'COPIED_VERIFIED'))
+                      db.commit();digests.append(h)
+                  # Re-read every archived destination before authorising any overlay pruning.
+                  for p,dest,n,h in db.execute('SELECT source,destination,size,digest FROM archive'):
+                      if d.digest(d.NAS,dest,n)[:2]!=['OK',h]:raise RuntimeError('NAS recheck failed')
+                  send(digests);outcomes=recv()
+                  if len(outcomes)!=15:raise RuntimeError('invalid prune response')
+                  for (p,n),status in zip(jobs,outcomes):
+                      db.execute('UPDATE archive SET status=? WHERE source=?',('COPIED_VERIFIED_'+status,p))
+                  db.commit()
+                  print('ARCHIVED_VERIFIED=15 BYTES=150')
+                  print('OVERLAY_REMOVED='+str(outcomes.count('REMOVED_OVERLAY')))
+                  if any(x!='REMOVED_OVERLAY' for x in outcomes):raise RuntimeError('Some source files retained')
+              finally:
+                  proc.stdin.close()
+                  if proc.wait(timeout=30)!=0:raise RuntimeError('worker cleanup failed')
+          
+          def selftest():
+              with tempfile.TemporaryDirectory() as t:
+                  assert put(os.fsencode(t),b'Joshan/duplicates/a/b',b'hello')==hashlib.sha256(b'hello').hexdigest()
+                  put(os.fsencode(t),b'Joshan/duplicates/a/b',b'hello')
+                  try:put(os.fsencode(t),b'Joshan/duplicates/a/b',b'world')
+                  except ValueError:pass
+                  else:raise AssertionError('overwrote existing file')
+              print('ARCHIVE_SELFTEST=PASS')
+          
+          if __name__=='__main__':
+              {'worker':worker,'controller':controller,'selftest':selftest}[sys.argv[1]]()
+          ARCHIVE_PY
+          cat > "$W/archive-worker.sh" <<'ARCHIVE_SH'
+          #!/bin/bash
+          set -Eeuo pipefail
+          test "$(hostname -s)" = TowerPC
+          test "$(id -un)" = joshan
+          W="$HOME/.local/state/ssd4-recovery"
+          M=/mnt/ssd4-verified
+          test "$(readlink -f /dev/disk/by-id/ata-P3-2TB_9P50427000681)" = /dev/sdb
+          test "$(lsblk -dn -o SERIAL /dev/sdb | xargs)" = 9P50427000681
+          test "$(lsblk -bdn -o SIZE,RO /dev/sdb | xargs)" = "2048408248320 1"
+          test "$(lsblk -dn -o MODEL /dev/sdb | xargs)" = P3-2TB
+          test "$(lsblk -dn -o RO /dev/sdb1 | xargs)" = 1
+          test "$(lsblk -bdn -o SIZE,RO /dev/nbd0 | xargs)" = "2048407149568 0"
+          test "$(findmnt -n -o SOURCE --mountpoint /mnt/ssd4-repair)" = /dev/loop0
+          test "$(sudo -n /usr/sbin/qm status 100)" = "status: stopped"
+          test "$(sudo -n /usr/sbin/qm status 101)" = "status: stopped"
+          ! mountpoint -q "$M"
+          sudo -n /usr/bin/qemu-img info -U --output=json /mnt/ssd4-repair/repair.qcow2 | python3 -c 'import json,os,sys;d=json.load(sys.stdin);assert d["format"]=="qcow2";assert os.path.realpath(d["backing-filename"])=="/dev/sdb1";assert d["virtual-size"]==2048407149568'
+          pid=$(cat /sys/class/block/nbd0/pid)
+          [[ "$pid" =~ ^[0-9]+$ ]]
+          sudo -n /usr/bin/cat "/proc/$pid/cmdline" | tr '\0' '\n' | grep -Fxq /mnt/ssd4-repair/repair.qcow2
+          sudo -n /usr/sbin/dumpe2fs -h /dev/nbd0 2>/dev/null | grep -Eq '^Filesystem state:[[:space:]]+clean$'
+          sudo -n /usr/bin/mount -t ext4 -o rw,nosuid,nodev,noexec /dev/nbd0 "$M"
+          trap 'sudo -n /usr/bin/umount "$M"' EXIT
+          exec_status=0
+          nice -n 10 python3 "$W/archive.py" worker || exec_status=$?
+          exit "$exec_status"
+          ARCHIVE_SH
+          chmod 700 "$W/archive.py" "$W/archive-worker.sh"
+          python3 "$W/archive.py" selftest
+          bash -n "$W/archive-worker.sh"
+          SSH=(ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor)
+          "${SSH[@]}" 'umask 077; cat > "$HOME/.local/state/ssd4-recovery/archive.py"' < "$W/archive.py"
+          "${SSH[@]}" 'umask 077; cat > "$HOME/.local/state/ssd4-recovery/archive-worker.sh"; chmod 700 "$HOME/.local/state/ssd4-recovery/archive-worker.sh"; bash -n "$HOME/.local/state/ssd4-recovery/archive-worker.sh"; python3 "$HOME/.local/state/ssd4-recovery/archive.py" selftest' < "$W/archive-worker.sh"
+          python3 "$W/archive.py" controller > "$W/archive-run.log" 2>&1 || { echo ARCHIVE_FAILED_LOCAL_LOG_PRESERVED; exit 1; }
+          grep -E '^(ARCHIVED_VERIFIED|OVERLAY_REMOVED)=' "$W/archive-run.log"
+          "${SSH[@]}" 'test "$(cat /sys/class/block/sdb/ro)" = 1; test "$(cat /sys/class/block/sdb1/ro)" = 1; ! mountpoint -q /mnt/ssd4-verified; sudo -n /usr/sbin/dumpe2fs -h /dev/nbd0 2>/dev/null | grep "^Filesystem state:"; echo PHYSICAL_READ_ONLY=YES; echo OVERLAY_UNMOUNTED=YES'
