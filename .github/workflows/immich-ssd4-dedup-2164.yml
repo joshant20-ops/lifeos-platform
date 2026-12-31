@@ -1,0 +1,39 @@
+name: SSD3 qualification preflight (#2164)
+on:
+  push:
+    branches: [diag/immich-ssd4-readonly-2164]
+    paths: ['.github/workflows/immich-ssd4-dedup-2164.yml']
+permissions: {}
+concurrency:
+  group: lifeos-pi5-control
+  cancel-in-progress: false
+jobs:
+  inspect:
+    runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
+    timeout-minutes: 3
+    steps:
+      - name: Read-only disk and VM identification
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$(hostname -s)" = Docker
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          test "$(hostname -s)" = TowerPC
+          echo PHYSICAL_DISKS
+          lsblk -d -e 7,11,43 -o NAME,SIZE,MODEL,SERIAL,TRAN,RO
+          echo DISK_LAYOUT
+          lsblk -e 7,11,43 -o NAME,SIZE,FSTYPE,LABEL,RO,MOUNTPOINTS
+          if test -e /dev/disk/by-id/ata-P3-2TB_9P50427000681; then echo SSD4_STILL_CONNECTED; else echo SSD4_OFFLINE=YES; fi
+          echo VM_STATUS
+          sudo -n /usr/sbin/qm status 100
+          sudo -n /usr/sbin/qm status 101
+          sudo -n /usr/sbin/qm status 102
+          echo RECOVERY_MOUNTS
+          findmnt -n --mountpoint /mnt/immich-backup || true
+          findmnt -n --mountpoint /mnt/ssd4-repair || true
+          echo AVAILABLE_TEST_TOOLS
+          command -v smartctl fio f3probe f3write badblocks wipefs || true
+          echo CURRENT_POOLS
+          sudo -n /usr/sbin/zpool list || true
+          REMOTE
