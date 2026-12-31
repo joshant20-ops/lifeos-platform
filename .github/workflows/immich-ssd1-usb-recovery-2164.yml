@@ -10,7 +10,7 @@ concurrency:
 jobs:
   inspect:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
       - name: Attempt one protected read-only import
         shell: bash
@@ -36,9 +36,9 @@ jobs:
           ! pgrep -x zpool
           ! pgrep -x zdb
           test -z "$(sudo -n /usr/sbin/zpool list -H -o name)"
-          echo "IMPORT_ATTEMPT $(date -Is)"
+          echo "FORCED_READ_ONLY_IMPORT $(date -Is)"
           set +e
-          timeout --kill-after=10s 150s sudo -n /usr/sbin/zpool import -N -o readonly=on -R /mnt/recovery -d "$P" MediaPool
+          timeout --kill-after=10s 360s sudo -n /usr/sbin/zpool import -f -N -o readonly=on -R /mnt/recovery -d "$P" MediaPool
           R=$?
           set -e
           echo "IMPORT_EXIT=$R"
