@@ -32,6 +32,8 @@ jobs:
           systemctl show immich-media-recovery.service -p ActiveState -p SubState -p Result -p ExecStart
           findmnt -n --mountpoint /mnt/immich-backup || true
           sudo -n /usr/sbin/zpool list || true
+          echo RECOVERY_SCRIPT
+          if test -r /usr/local/sbin/immich-media-recovery; then cat /usr/local/sbin/immich-media-recovery; else ls -l /usr/local/sbin/immich-media-recovery; fi
           echo KERNEL_USB_ACTIVITY
           sudo -n /usr/bin/dmesg -T | grep -Ei 'usb [0-9]|uas|scsi host|\[sd[a-z]+\]|I/O error' | tail -20 || true
           REMOTE
