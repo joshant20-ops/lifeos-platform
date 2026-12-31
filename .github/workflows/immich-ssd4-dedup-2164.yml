@@ -1,4 +1,4 @@
-name: SSD4 dedup progress (#2164)
+name: SSD4 mismatch preflight (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -12,86 +12,30 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 2
     steps:
-      - name: Check ongoing comparison without stopping it
+      - name: Read-only mismatch and capacity check
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          W="$HOME/.local/state/ssd4-recovery"
-          systemctl --user show ssd4-dedup-v2 -p ActiveState -p SubState -p Result -p MainPID
-          cat "$W/progress.txt"
-          python3 - "$W/candidates.dat" <<'PY'
-          import sys
-          with open(sys.argv[1],"rb") as f: rows=f.read().split(b"\0")[:128]
-          size=sum(int(r.split(b"\t",1)[0]) for r in rows)
-          print("FIRST_BATCH_BYTES",size)
+          systemctl --user show ssd4-dedup-v2 -p SubState -p Result
+          systemctl --user show ssd4-cross-v1 -p SubState -p Result || true
+          cat "$HOME/.local/state/ssd4-recovery/progress.txt"
+          findmnt -n --mountpoint /mnt/synology
+          df -h /mnt/synology
+          python3 - <<'PY'
+          from pathlib import Path
+          import sqlite3,os
+          p=Path.home()/'.local/state/ssd4-recovery/dedup-v2.sqlite'
+          db=sqlite3.connect(p.as_uri()+'?mode=ro',uri=True)
+          rows=db.execute("SELECT rel,size FROM results WHERE status='HASH_MISMATCH'").fetchall()
+          mine=[(p,n) for p,n in rows if p.startswith(b'Joshan/')]
+          print('MISMATCH_TOTAL',len(rows),sum(n for p,n in rows))
+          print('JOSHAN_MISMATCH',len(mine),sum(n for p,n in mine))
+          print('OTHER_HOME_MISMATCH',len(rows)-len(mine),sum(n for p,n in rows)-sum(n for p,n in mine))
+          print('JOSHAN_HOME_WRITABLE',os.access('/mnt/synology/Joshan',os.W_OK))
+          dest=Path('/mnt/synology/Joshan/duplicates')
+          print('DUPLICATES_EXISTS',dest.exists())
+          if dest.exists():print('DUPLICATES_WRITABLE',dest.is_dir() and not dest.is_symlink() and os.access(dest,os.W_OK))
           PY
-          journalctl --user -u ssd4-dedup-v2 -n 12 --no-pager
-          p=$(systemctl --user show ssd4-dedup-v2 -p MainPID --value)
-          if test "$p" -gt 1; then
-            ps -L -p "$p" -o pid,tid,etime,time,stat,wchan:28
-            cat "/proc/$p/io" | grep -E '^(rchar|read_bytes|syscr):' || true
-          fi
-          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'REMOTE'
-          set -Eeuo pipefail
-          test "$(hostname -s)" = TowerPC
-          echo TOWER_OVERLAY
-          findmnt -n --mountpoint /mnt/ssd4-verified || true
-          lsblk -o NAME,RO /dev/sdb
-          df -h /mnt/ssd4-repair
-          echo WORKER_STATUS
-          ps -u joshan -o pid,etime,time,stat,comm | grep -E 'python3|worker.sh' | tail -10 || true
-          echo INVENTORY_AVAILABILITY
-          for f in "$HOME/nas-sizes-v2.dat" "$HOME/nas-snapshot.dat" "$HOME/ssd4-candidates.dat"; do
-            if test -r "$f"; then stat -c '%s bytes %n' "$f"; fi
-          done
-          echo CROSS_PATH_CANDIDATE_ESTIMATE
-          sudo -n /usr/bin/cat /mnt/ssd4-repair/ssd4-sizes.dat | python3 -c '
-          import sys,os
-          from collections import Counter
-          def records(f):
-              buf=b""
-              while True:
-                  b=f.read(2**20)
-                  if not b:break
-                  rows=(buf+b).split(b"\0")
-                  buf=rows.pop()
-                  for row in rows:
-                      a,p=row.split(b"\t",1)
-                      if not a.isdigit(): a,p=p,a
-                      yield int(a),p
-              if buf: raise ValueError("partial record")
-          h=os.path.expanduser("~")
-          with open(h+"/nas-sizes-v2.dat","rb") as f:
-              sizes={n for n,p in records(f) if p.startswith(b"/mnt/synology/")}
-          with open(h+"/ssd4-candidates.dat","rb") as f:
-              already={p for n,p in records(f)}
-          prefix=b"/mnt/ssd4-verified/Tailor_1/"
-          c=Counter();z=Counter()
-          for n,p in records(sys.stdin.buffer):
-              if not p.startswith(prefix):continue
-              rel=p[len(prefix):]
-              if rel.startswith(b"homes/") and b"/mnt/synology/"+rel[6:] in already:continue
-              if n in sizes:
-                  key=rel.split(b"/",1)[0].decode("ascii","replace")
-                  c[key]+=1;z[key]+=n
-          for key in sorted(c):
-              print("ADDITIONAL_SIZE_CANDIDATES",key,c[key],round(z[key]/2**30,2),"GiB")
-          print("TOTAL_ADDITIONAL_SIZE_CANDIDATES",sum(c.values()),round(sum(z.values())/2**30,2),"GiB")
-          '
-          REMOTE
-
-# Readback after warm-up.
-
-# Status readback 2026-12-30 21:10 UTC
-
-# Status readback 2026-12-30 23:10 UTC
-
-# Status readback 2026-12-31 00:10 UTC.
-
-# Status readback 2026-12-31 05:10 UTC.
-
-# Read-only recovery status 2026-12-31 09:10 UTC
-
-# Operator reports completed; verify actual state 2026-12-31.
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'lsblk -o NAME,RO /dev/sdb; findmnt -n --mountpoint /mnt/ssd4-verified || true; df -h /mnt/ssd4-repair /mnt/immich-backup'
