@@ -10,9 +10,9 @@ concurrency:
 jobs:
   inspect:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 4
+    timeout-minutes: 2
     steps:
-      - name: Safely retire disconnected read-only recovery pool
+      - name: Check reconnected SSD1 and restore protection
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -22,30 +22,32 @@ jobs:
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'CHECK'
           set -Eeuo pipefail
           test "$(hostname -s)" = TowerPC
-          test ! -b /dev/disk/by-id/ata-SSD_4TB_001564
-          test "$(systemctl show immich-media-recovery.service -p MainPID --value)" = 0
-          ! pgrep -x rsync
-          ! pgrep -x zpool
-          test "$(sudo -n /usr/sbin/qm status 100)" = "status: stopped"
-          test "$(sudo -n /usr/sbin/qm status 101)" = "status: stopped"
-          B=/dev/disk/by-id/ata-WDC_WD1005FBYZ-01YCBB2_WD-WMC6M0H9UJ18-part1
-          test "$(findmnt -n -o SOURCE -M /mnt/immich-backup)" = "$(readlink -f "$B")"
-          echo "FLUSH_BACKUP_HDD"
-          sync -f /mnt/immich-backup
-          echo "BACKUP_SIZE"
-          du -sh /mnt/immich-backup/Immich-Media-Recovery 2>/dev/null || true
-          df -h /mnt/immich-backup
-          echo "POOL_PROTECTION"
-          test "$(timeout 15 sudo -n /usr/sbin/zpool get -H -o value readonly MediaPool)" = on
-          echo "UNMOUNT_RECOVERY"
-          if mountpoint -q /mnt/recovery/MediaPool/Immich; then
-            test "$(findmnt -n -o SOURCE -M /mnt/recovery/MediaPool/Immich)" = MediaPool/Immich
-            timeout --kill-after=5s 45s sudo -n /usr/sbin/zfs unmount MediaPool/Immich
+          echo DISKS
+          lsblk -d -e 7,11,43 -o NAME,SIZE,MODEL,SERIAL,TRAN,RO
+          echo USB_TOPOLOGY
+          lsusb -t
+          echo RECOVERY_STATE
+          systemctl show immich-media-recovery.service -p ActiveState -p SubState -p MainPID -p Result
+          echo ZFS_WORKERS
+          ps -eo pid,stat,comm | grep -E 'rsync|zpool|zdb|badblocks' || true
+          echo SSD1_DISCOVERY
+          D=/dev/disk/by-id/ata-SSD_4TB_001564
+          P="$D-part1"
+          if test -b "$D" && test -b "$P"; then
+            test "$(lsblk -dn -o SERIAL "$D" | xargs)" = 001564
+            test "$(lsblk -dn -o SIZE -b "$D")" = 4000787030016
+            test -z "$(lsblk -nr -o MOUNTPOINTS "$D" | tr -d '[:space:]')"
+            sudo -n /usr/sbin/blockdev --setro "$D"
+            sudo -n /usr/sbin/blockdev --setro "$P"
+            lsblk -o NAME,SIZE,RO "$D"
+            echo SSD1_RECONNECTED_AND_PROTECTED
+          else
+            echo SSD1_NOT_CONNECTED
           fi
-          echo "EXPORT_RECOVERY_POOL"
-          timeout --kill-after=5s 60s sudo -n /usr/sbin/zpool export MediaPool
-          echo "VERIFY"
-          sudo -n /usr/sbin/zpool list
-          findmnt -rn -t zfs -o SOURCE,TARGET || true
-          systemctl show immich-media-recovery.service -p MainPID -p SubState -p Result
+          echo KERNEL_RECENT
+          sudo -n /usr/bin/dmesg -T | grep -Ei 'usb [0-9]-[0-9]|sdd|uas|I/O error' | tail -18 || true
+          echo POOLS
+          if ! pgrep -x zpool >/dev/null && ! pgrep -x zdb >/dev/null; then
+            timeout --kill-after=3s 15s sudo -n /usr/sbin/zpool list
+          fi
           CHECK
