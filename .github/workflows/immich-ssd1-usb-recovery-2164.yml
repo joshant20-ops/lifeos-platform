@@ -29,32 +29,28 @@ jobs:
           test "$(lsblk -dn -o SERIAL "$D" | xargs)" = 001564
           test "$(lsblk -dn -o TRAN "$D" | xargs)" = usb
           test "$(lsblk -dn -o LABEL "$P" | xargs)" = MediaPool
-          test -z "$(lsblk -nr -o MOUNTPOINTS "$D" | tr -d '[:space:]')"
-          echo VM_STATUS
-          sudo -n /usr/sbin/qm status 100 && sudo -n /usr/sbin/qm status 101
-          echo POOL_STATUS
-          sudo -n /usr/sbin/zpool list
-          echo PROTECTION
-          if sudo -n -l /usr/sbin/blockdev --setro "$D" >/dev/null 2>&1 && sudo -n -l /usr/sbin/blockdev --setro "$P" >/dev/null 2>&1; then
-            sudo -n /usr/sbin/blockdev --setro "$D"
-            sudo -n /usr/sbin/blockdev --setro "$P"
-          else
-            echo EXACT_READ_ONLY_COMMANDS_NOT_AUTHORISED
-          fi
-          lsblk -o NAME,RO,SIZE,FSTYPE,LABEL "$D"
-          echo EXISTING_SCRIPT
-          if sudo -n -l /usr/bin/cat /usr/local/sbin/immich-media-recovery >/dev/null 2>&1; then
-            sudo -n /usr/bin/cat /usr/local/sbin/immich-media-recovery
-          else
-            echo SCRIPT_READ_NOT_AUTHORISED
-          fi
-          systemctl cat immich-media-recovery.service
-          echo BACKUP_HDD
-          lsblk -o NAME,SIZE,RO,FSTYPE,LABEL,MOUNTPOINTS "$B"
-          findmnt -n --mountpoint /mnt/immich-backup || true
-          echo PERMITTED_FIXED_OPERATIONS
-          for cmd in "/usr/sbin/zdb -l $P" "/usr/sbin/zpool import -d $P" "/usr/sbin/zpool import -N -o readonly=on -R /mnt/recovery -d $P MediaPool" "/usr/bin/mount -t ntfs3 $B /mnt/immich-backup" "/usr/bin/systemctl start immich-media-recovery.service"; do
+          test "$(sudo -n /usr/sbin/blockdev --getro "$D")" = 1
+          test "$(sudo -n /usr/sbin/blockdev --getro "$P")" = 1
+          test "$(sudo -n /usr/sbin/qm status 100)" = "status: stopped"
+          test "$(sudo -n /usr/sbin/qm status 101)" = "status: stopped"
+          echo ALL_DISK_ALIASES
+          find /dev/disk/by-id -maxdepth 1 -type l -lname "*sdd*" -printf "%f -> %l\n"
+          echo SCRIPT_UPDATE_ACCESS
+          for cmd in "/usr/bin/tee /usr/local/sbin/immich-media-recovery" "/usr/bin/tee /etc/systemd/system/immich-media-recovery.service.d/usb.conf" "/usr/bin/cp /usr/local/sbin/immich-media-recovery /usr/local/sbin/immich-media-recovery.pre-usb" "/usr/sbin/zfs mount MediaPool/Immich" "/usr/bin/systemctl start --no-block immich-media-recovery.service" "/usr/bin/systemctl stop immich-media-recovery.service"; do
             read -r -a argv <<< "$cmd"
             if sudo -n -l "${argv[@]}" >/dev/null 2>&1; then printf 'ALLOWED %s\n' "$cmd"; else printf 'UNAVAILABLE %s\n' "$cmd"; fi
           done
+          echo ZFS_LABEL
+          timeout 35 sudo -n /usr/sbin/zdb -l "$P" | grep -E 'LABEL|name:|pool_guid:|top_guid:|guid:|path:|state:|txg:' | head -60 || true
+          echo POOL_DISCOVERY
+          timeout 35 sudo -n /usr/sbin/zpool import -d "$P" || true
+          echo BACKUP_MOUNT
+          test "$(lsblk -dn -o SERIAL "$(lsblk -dn -o PKNAME "$B" | sed 's|^|/dev/|')" | xargs)" = WD-WMC6M0H9UJ18
+          if ! mountpoint -q /mnt/immich-backup; then
+            test -z "$(lsblk -dn -o MOUNTPOINTS "$B" | tr -d '[:space:]')"
+            sudo -n /usr/bin/mount -t ntfs3 "$B" /mnt/immich-backup
+          fi
+          test "$(findmnt -n -o SOURCE -M /mnt/immich-backup)" = "$(readlink -f "$B")"
+          df -h /mnt/immich-backup
+          ls -ld /mnt/immich-backup/Immich-Media-Recovery
           REMOTE
