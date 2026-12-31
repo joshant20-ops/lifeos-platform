@@ -10,52 +10,91 @@ concurrency:
 jobs:
   inspect:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 6
+    timeout-minutes: 3
     steps:
-      - name: Verify imported pool and mount Immich read-only
+      - name: Start guarded USB SSD1 recovery
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           systemctl --user show ssd3-qualification -p SubState -p Result
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'REMOTE'
+          W="$HOME/.local/state/ssd4-recovery"
+          install -d -m 700 "$W"
+          cat > "$W/ssd1-recovery-space-guard.sh" <<'GUARD'
+          #!/bin/bash
+          set -uo pipefail
+          seen=0
+          for ((i=0;;i++)); do
+            if msg=$(ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 joshan@TowerPC.Tailor 'bash -s' <<'CHECK'
+          set -eu
+          test "$(hostname -s)" = TowerPC
+          D=/dev/disk/by-id/ata-SSD_4TB_001564
+          B=/dev/disk/by-id/ata-WDC_WD1005FBYZ-01YCBB2_WD-WMC6M0H9UJ18-part1
+          M=/mnt/recovery/MediaPool/Immich
+          DEST=/mnt/immich-backup
+          state=$(systemctl show immich-media-recovery.service -p ActiveState --value)
+          if [[ "$state" != active && "$state" != activating ]]; then
+            echo "IDLE $state"
+            exit 0
+          fi
+          if [[ "$(lsblk -dn -o SERIAL "$D" | xargs)" != 001564 ]] ||
+             [[ "$(sudo -n /usr/sbin/blockdev --getro "$D")" != 1 ]] ||
+             [[ "$(sudo -n /usr/sbin/blockdev --getro "$D-part1")" != 1 ]] ||
+             [[ "$(findmnt -n -o SOURCE -M "$M")" != MediaPool/Immich ]] ||
+             ! findmnt -n -o OPTIONS -M "$M" | grep -Eq '(^|,)ro(,|$)' ||
+             [[ "$(findmnt -n -o SOURCE -M "$DEST")" != "$(readlink -f "$B")" ]] ||
+             [[ "$(df -B1 --output=avail "$DEST" | tail -1 | xargs)" -le 32212254720 ]]; then
+            echo "STOP: mount, source protection or 30 GiB minimum space guard"
+            sudo -n /usr/bin/systemctl stop --no-block immich-media-recovery.service
+            exit 0
+          fi
+          echo "RUNNING free_bytes=$(df -B1 --output=avail "$DEST" | tail -1 | xargs)"
+          CHECK
+          ); then
+              printf '%s %s\n' "$(date -Is)" "$msg"
+              case "$msg" in
+                RUNNING*) seen=1 ;;
+                STOP*) exit 0 ;;
+                IDLE*) if ((seen || i >= 12)); then exit 0; fi ;;
+              esac
+            else
+              echo "$(date -Is) SSH guard check failed; will retry" >&2
+            fi
+            sleep 15
+          done
+          GUARD
+          chmod 700 "$W/ssd1-recovery-space-guard.sh"
+          bash -n "$W/ssd1-recovery-space-guard.sh"
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'CHECK'
           set -Eeuo pipefail
           test "$(hostname -s)" = TowerPC
           D=/dev/disk/by-id/ata-SSD_4TB_001564
-          P="$D-part1"
+          B=/dev/disk/by-id/ata-WDC_WD1005FBYZ-01YCBB2_WD-WMC6M0H9UJ18-part1
           M=/mnt/recovery/MediaPool/Immich
           test "$(lsblk -dn -o SERIAL "$D" | xargs)" = 001564
           test "$(sudo -n /usr/sbin/blockdev --getro "$D")" = 1
-          test "$(sudo -n /usr/sbin/blockdev --getro "$P")" = 1
+          test "$(sudo -n /usr/sbin/blockdev --getro "$D-part1")" = 1
           test "$(sudo -n /usr/sbin/qm status 100)" = "status: stopped"
           test "$(sudo -n /usr/sbin/qm status 101)" = "status: stopped"
-          test "$(timeout 20 sudo -n /usr/sbin/zpool get -H -o value readonly MediaPool)" = on
-          echo "POOL_READ_ONLY_CONFIRMED"
-          timeout 30 sudo -n /usr/sbin/zpool status -P MediaPool
-          test "$(timeout 20 sudo -n /usr/sbin/zpool get -H -o value altroot MediaPool)" = /mnt/recovery
-          echo "DATASET_LIST"
-          timeout --kill-after=5s 60s sudo -n /usr/sbin/zfs list -r -o name,mounted,mountpoint MediaPool
-          if ! mountpoint -q "$M"; then
-            echo "DATASET_MOUNT_ATTEMPT $(date -Is)"
-            timeout --kill-after=10s 180s sudo -n /usr/sbin/zfs mount -o ro MediaPool/Immich
-          fi
+          test "$(sudo -n /usr/sbin/zpool get -H -o value readonly MediaPool)" = on
           test "$(findmnt -n -o SOURCE -M "$M")" = MediaPool/Immich
           findmnt -n -o OPTIONS -M "$M" | grep -Eq '(^|,)ro(,|$)'
-          echo "SOURCE_MOUNT"
-          findmnt -n -o SOURCE,TARGET,OPTIONS -M "$M"
-          B=/dev/disk/by-id/ata-WDC_WD1005FBYZ-01YCBB2_WD-WMC6M0H9UJ18
-          test "$(lsblk -dn -o SERIAL "$B" | xargs)" = WD-WMC6M0H9UJ18
-          test -b "$B-part1"
-          if ! mountpoint -q /mnt/immich-backup; then
-            test -z "$(lsblk -dn -o MOUNTPOINTS "$B-part1" | tr -d '[:space:]')"
-            sudo -n /usr/bin/mount -t ntfs3 "$B-part1" /mnt/immich-backup
-          fi
-          test "$(findmnt -n -o SOURCE -M /mnt/immich-backup)" = "$(readlink -f "$B-part1")"
-          test -d /mnt/immich-backup/Immich-Media-Recovery
-          findmnt -n -o OPTIONS -M /mnt/immich-backup | grep -Eq '(^|,)rw(,|$)'
-          echo "BACKUP_SPACE"
-          df -h /mnt/immich-backup
+          test "$(findmnt -n -o SOURCE -M /mnt/immich-backup)" = "$(readlink -f "$B")"
           test "$(df -B1 --output=avail /mnt/immich-backup | tail -1 | xargs)" -gt 32212254720
-          echo "RECOVERY_PREREQUISITES_VERIFIED"
-          REMOTE
+          test -d /mnt/immich-backup/Immich-Media-Recovery
+          sudo -n -l /usr/bin/systemctl stop --no-block immich-media-recovery.service >/dev/null
+          ! pgrep -x rsync
+          CHECK
+          if systemctl --user is-active --quiet ssd1-recovery-space-guard.service; then
+            echo "Existing guard active; not replacing it"
+          else
+            systemd-run --user --unit=ssd1-recovery-space-guard --property=Restart=on-failure --property=RestartSec=15 "$W/ssd1-recovery-space-guard.sh"
+          fi
+          sleep 2
+          systemctl --user is-active ssd1-recovery-space-guard.service
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n /usr/bin/systemctl start --no-block immich-media-recovery.service; sleep 3; systemctl show immich-media-recovery.service -p ActiveState -p SubState -p MainPID -p Result; ps -eo pid,stat,comm | grep -E "rsync|immich-media" || true'
+          sleep 16
+          systemctl --user show ssd1-recovery-space-guard.service -p ActiveState -p SubState -p Result
+          journalctl --user -u ssd1-recovery-space-guard.service -n 4 --no-pager
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'systemctl show immich-media-recovery.service -p ActiveState -p SubState -p MainPID -p Result; df -h /mnt/immich-backup; ps -eo pid,stat,comm | grep -E "rsync|immich-media" || true'
