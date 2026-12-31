@@ -1,4 +1,4 @@
-name: SSD3 qualification preflight (#2164)
+name: SSD3 SMART and blank disk inspection (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -12,28 +12,35 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Read-only disk and VM identification
+      - name: Verify new disk identity, signatures and SMART baseline
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'REMOTE'
           set -Eeuo pipefail
+          D=/dev/disk/by-id/ata-WDC_WD40EFZZ-68CPAN0_WD-WX12DA6KKD29
           test "$(hostname -s)" = TowerPC
-          echo PHYSICAL_DISKS
-          lsblk -d -e 7,11,43 -o NAME,SIZE,MODEL,SERIAL,TRAN,RO
-          echo DISK_LAYOUT
-          lsblk -e 7,11,43 -o NAME,SIZE,FSTYPE,LABEL,RO,MOUNTPOINTS
-          if test -e /dev/disk/by-id/ata-P3-2TB_9P50427000681; then echo SSD4_STILL_CONNECTED; else echo SSD4_OFFLINE=YES; fi
-          echo VM_STATUS
-          sudo -n /usr/sbin/qm status 100
-          sudo -n /usr/sbin/qm status 101
-          sudo -n /usr/sbin/qm status 102
-          echo RECOVERY_MOUNTS
-          findmnt -n --mountpoint /mnt/immich-backup || true
-          findmnt -n --mountpoint /mnt/ssd4-repair || true
-          echo AVAILABLE_TEST_TOOLS
-          command -v smartctl fio f3probe f3write badblocks wipefs || true
-          echo CURRENT_POOLS
-          sudo -n /usr/sbin/zpool list || true
+          test -b "$D"
+          test "$(lsblk -dn -o SERIAL "$D" | xargs)" = WD-WX12DA6KKD29
+          test "$(lsblk -nr -o TYPE "$D")" = disk
+          test -z "$(lsblk -nr -o MOUNTPOINTS "$D" | tr -d '[:space:]')"
+          test ! -e /dev/disk/by-id/ata-P3-2TB_9P50427000681
+          echo DISK_BYTES
+          lsblk -bdn -o SIZE,MODEL,SERIAL,RO "$D"
+          echo SIGNATURES
+          sudo -n /usr/sbin/wipefs --no-act "$D" || echo WIPEFS_UNAVAILABLE
+          echo PARTITION_TABLE
+          sudo -n /usr/sbin/fdisk -l "$D" || echo FDISK_UNAVAILABLE
+          echo SMART_BASELINE
+          sudo -n /usr/sbin/smartctl -x "$D"
+          echo KERNEL_ERRORS
+          sudo -n /usr/bin/dmesg -T | grep -Ei 'I/O error|hard resetting link|failed command|sdb' | tail -15 || true
+          echo TEST_TOOLS
+          for p in /usr/bin/fio /usr/sbin/badblocks /usr/bin/f3probe /usr/bin/f3write; do
+            if test -x "$p"; then echo "PRESENT $p"; fi
+          done
+          if sudo -n -l /usr/sbin/smartctl -t long "$D" >/dev/null 2>&1; then echo SMART_LONG_AUTHORIZED=YES; fi
+          if sudo -n -l /usr/sbin/badblocks -wsv -b 4096 -t random "$D" >/dev/null 2>&1; then echo BADBLOCKS_AUTHORIZED=YES; fi
+          if sudo -n -l /usr/bin/fio --name=ssd3-full --filename="$D" --rw=write --bs=1M --direct=1 --ioengine=sync --verify=sha256 --do_verify=1 --verify_fatal=1 --size=100% >/dev/null 2>&1; then echo FIO_AUTHORIZED=YES; fi
           REMOTE
