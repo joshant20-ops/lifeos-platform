@@ -61,3 +61,45 @@ jobs:
           command -v tar python3 rsync
           if sudo -n -l /usr/bin/mount -t ext4 -o ro,noload,nosuid,nodev,noexec /dev/nbd0 /mnt/ssd4-verified >/dev/null 2>&1; then echo READ_ONLY_MOUNT_ALLOWED=YES; else echo READ_ONLY_MOUNT_ALLOWED=NO; fi
           DESTCHECK
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'INVENTORY'
+          set -Eeuo pipefail
+          test "$(hostname -s)" = TowerPC
+          test "$(readlink -f /dev/disk/by-id/ata-P3-2TB_9P50427000681)" = /dev/sdb
+          test "$(cat /sys/class/block/sdb/ro)" = 1
+          test "$(cat /sys/class/block/sdb1/ro)" = 1
+          test "$(findmnt -n -o SOURCE --mountpoint /mnt/ssd4-repair)" = /dev/loop0
+          ! mountpoint -q /mnt/ssd4-verified
+          sudo -n /usr/bin/qemu-img info -U --output=json /mnt/ssd4-repair/repair.qcow2 | python3 -c 'import json,os,sys;d=json.load(sys.stdin);assert d["format"]=="qcow2";assert os.path.realpath(d["backing-filename"])=="/dev/sdb1";assert d["virtual-size"]==2048407149568'
+          pid=$(cat /sys/class/block/nbd0/pid)
+          sudo -n /usr/bin/cat "/proc/$pid/cmdline" | tr '\0' '\n' | grep -Fxq /mnt/ssd4-repair/repair.qcow2
+          sudo -n /usr/bin/mount -t ext4 -o ro,noload,nosuid,nodev,noexec /dev/nbd0 /mnt/ssd4-verified
+          trap 'sudo -n /usr/bin/umount /mnt/ssd4-verified' EXIT
+          findmnt -n -o SOURCE,OPTIONS --mountpoint /mnt/ssd4-verified
+          echo BACKUP_TARGET_PERMISSIONS
+          stat -c '%a %U:%G %n' /mnt/immich-backup
+          command -v gpg || true
+          command -v openssl || true
+          python3 - <<'PY'
+          import os
+          root='/mnt/ssd4-verified/Tailor_1'
+          groups={}
+          for name in os.listdir(root):
+              p=os.path.join(root,name)
+              if name=='photo' and os.path.isdir(p):
+                  groups['photo']=[os.path.join(p,x) for x in sorted(os.listdir(p))]
+              else:groups[name]=[p]
+          for group,paths in sorted(groups.items()):
+              n=total=err=0
+              for p in paths:
+                  try:
+                      if not os.path.isdir(p):
+                          s=os.lstat(p);n+=1;total+=s.st_size
+                          continue
+                      for parent,dirs,files in os.walk(p,followlinks=False,onerror=lambda e:None):
+                          for f in files:
+                              try:s=os.lstat(os.path.join(parent,f));n+=1;total+=s.st_size
+                              except OSError:err+=1
+                  except OSError:err+=1
+              print('GROUP',group,'FILES',n,'GIB',round(total/2**30,3),'STAT_ERRORS',err,'SUBGROUPS',len(paths))
+          PY
+          INVENTORY
