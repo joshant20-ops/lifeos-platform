@@ -1,4 +1,4 @@
-name: SSD4 safe Tower poweroff (#2164)
+name: SSD4 hardware change wake guard (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,69 +8,22 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  shutdown:
+  guard:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 5
+    timeout-minutes: 2
     steps:
-      - name: Gracefully shut down Tower after recovery is stopped
+      - name: Pause only the recovery-specific lease timer when authorised
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
-          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          test "$(systemctl --user show ssd4-residual-backup -p MainPID --value)" = 0
-          ! systemctl --user is-active --quiet ssd4-cross-v1
-          echo PI_TOWER_CONTROL_UNITS
-          systemctl list-units --all --no-legend | awk '$1 ~ /tower|immich.*lease|recovery.*lease/ {print $1,$3,$4}'
-          systemctl --user list-units --all --no-legend | awk '$1 ~ /tower|immich.*lease|recovery.*lease/ {print $1,$3,$4}'
-          SSH=(ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor)
-          "${SSH[@]}" 'bash -s' <<'REMOTE'
-          set -Eeuo pipefail
-          test "$(hostname -s)" = TowerPC
-          test "$(cat /sys/class/block/sdb/ro)" = 1
-          test "$(cat /sys/class/block/sdb1/ro)" = 1
-          ! mountpoint -q /mnt/ssd4-verified
-          test "$(sudo -n /usr/sbin/qm status 100)" = "status: stopped"
-          test "$(sudo -n /usr/sbin/qm status 101)" = "status: stopped"
-          if test "$(sudo -n /usr/sbin/qm status 102)" = "status: running"; then
-            sudo -n /usr/sbin/qm shutdown 102
+          if sudo -n -l /usr/bin/systemctl stop immich-recovery-lease.timer >/dev/null 2>&1; then
+            sudo -n /usr/bin/systemctl stop immich-recovery-lease.timer
+            echo RECOVERY_TIMER_STOPPED=YES
+          else
+            echo RECOVERY_TIMER_STOP_AUTHORITY_UNAVAILABLE
           fi
-          test "$(sudo -n /usr/sbin/qm status 102)" = "status: stopped"
-          echo VM102_GRACEFULLY_STOPPED=YES
-          test "$(findmnt -n -o SOURCE --mountpoint /mnt/ssd4-repair)" = /dev/loop0
-          sudo -n /usr/bin/qemu-img info -U --output=json /mnt/ssd4-repair/repair.qcow2 | python3 -c 'import json,os,sys;d=json.load(sys.stdin);assert d["format"]=="qcow2";assert os.path.realpath(d["backing-filename"])=="/dev/sdb1";assert d["virtual-size"]==2048407149568'
-          pid=$(cat /sys/class/block/nbd0/pid)
-          sudo -n /usr/bin/cat "/proc/$pid/cmdline" | tr '\0' '\n' | grep -Fxq /mnt/ssd4-repair/repair.qcow2
-          sync
-          sudo -n /usr/bin/qemu-nbd --disconnect /dev/nbd0
-          for n in $(seq 1 10); do
-            if test "$(cat /sys/class/block/nbd0/size)" = 0; then break; fi
-            sleep 1
-          done
-          test "$(cat /sys/class/block/nbd0/size)" = 0
-          echo NBD_DISCONNECTED=YES
-          sudo -n /usr/bin/umount /mnt/ssd4-repair
-          ! mountpoint -q /mnt/ssd4-repair
-          echo RECOVERY_WORKSPACE_UNMOUNTED=YES
-          sync
-          sudo -n /usr/bin/umount /mnt/immich-backup
-          ! mountpoint -q /mnt/immich-backup
-          echo BACKUP_HDD_UNMOUNTED=YES
-          sync
-          echo SAFE_TO_POWEROFF=YES
-          REMOTE
-          "${SSH[@]}" 'sudo -n /usr/sbin/poweroff' || rc=$?
-          echo "POWEROFF_REQUEST_SENT rc=${rc:-0}"
-          # Verify that the host becomes unreachable in two successive checks.
-          offline=0
-          for n in $(seq 1 30); do
-            if ping -c 1 -W 2 192.168.0.201 >/dev/null 2>&1 || ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=3 joshan@TowerPC.Tailor 'true' >/dev/null 2>&1; then
-              offline=0
-            else
-              offline=$((offline+1))
-              if test "$offline" -ge 2; then echo TOWER_OFFLINE=YES; exit 0; fi
-            fi
-            sleep 3
-          done
-          echo TOWER_STILL_REACHABLE
-          exit 1
+          systemctl show immich-recovery-lease.timer -p ActiveState -p SubState
+          systemctl show immich-recovery-lease.service -p ActiveState -p SubState
+          systemctl show lifeos-tower-control.service -p ActiveState
+          if ping -c 1 -W 2 192.168.0.201 >/dev/null 2>&1; then echo TOWER_REACHABLE=YES; else echo TOWER_OFFLINE=YES; fi
