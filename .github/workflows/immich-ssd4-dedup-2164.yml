@@ -1,4 +1,4 @@
-name: SSD4 stop recovery for new SSD (#2164)
+name: SSD4 safe Tower poweroff (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,104 +8,69 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  stop:
+  shutdown:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 3
+    timeout-minutes: 5
     steps:
-      - name: Stop only residual backup processes and preserve recovery state
+      - name: Gracefully shut down Tower after recovery is stopped
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          W="$HOME/.local/state/ssd4-recovery"
+          test "$(systemctl --user show ssd4-residual-backup -p MainPID --value)" = 0
+          ! systemctl --user is-active --quiet ssd4-cross-v1
+          echo PI_TOWER_CONTROL_UNITS
+          systemctl list-units --all --no-legend | awk '$1 ~ /tower|immich.*lease|recovery.*lease/ {print $1,$3,$4}'
+          systemctl --user list-units --all --no-legend | awk '$1 ~ /tower|immich.*lease|recovery.*lease/ {print $1,$3,$4}'
           SSH=(ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor)
           "${SSH[@]}" 'bash -s' <<'REMOTE'
           set -Eeuo pipefail
           test "$(hostname -s)" = TowerPC
           test "$(cat /sys/class/block/sdb/ro)" = 1
           test "$(cat /sys/class/block/sdb1/ro)" = 1
-          python3 - <<'PY'
-          import os,signal,time
-          from pathlib import Path
-          target=os.fsencode(str(Path.home()/'.local/state/ssd4-recovery/residual-backup.py'))
-          def procs():
-              result={}
-              for p in Path('/proc').iterdir():
-                  if not p.name.isdigit():continue
-                  try:
-                      if p.stat().st_uid!=os.getuid():continue
-                      args=(p/'cmdline').read_bytes().split(b'\0')
-                      status=(p/'status').read_text()
-                      ppid=int(next(l.split()[1] for l in status.splitlines() if l.startswith('PPid:')))
-                      result[int(p.name)]=(ppid,args)
-                  except (OSError,StopIteration,ValueError):continue
-              return result
-          for attempt in range(12):
-              ps=procs()
-              roots={pid for pid,(parent,args) in ps.items() if len(args)>=3 and args[1]==target and args[2]==b'run'}
-              if not roots:
-                  print('BACKUP_PROCESS_STOPPED=YES');break
-              descendants=set(roots)
-              while True:
-                  extra={pid for pid,(parent,args) in ps.items() if parent in descendants}-descendants
-                  if not extra:break
-                  descendants.update(extra)
-              # Terminate only exact backup descendants, not QEMU, other VMs, or services.
-              for pid in sorted(descendants-roots):
-                  try:os.kill(pid,signal.SIGTERM)
-                  except ProcessLookupError:pass
-              # Allow child failure to propagate through archive cleanup.
-              time.sleep(2)
-              for pid in roots:
-                  ps2=procs()
-                  if pid in ps2 and target in ps2[pid][1]:
-                      try:os.kill(pid,signal.SIGTERM)
-                      except ProcessLookupError:pass
-              time.sleep(2)
-          else:raise RuntimeError('Backup did not exit')
-          PY
-          # The worker's EXIT trap normally unmounts; use the identical fixed unmount if necessary.
+          ! mountpoint -q /mnt/ssd4-verified
+          test "$(sudo -n /usr/sbin/qm status 100)" = "status: stopped"
+          test "$(sudo -n /usr/sbin/qm status 101)" = "status: stopped"
+          if test "$(sudo -n /usr/sbin/qm status 102)" = "status: running"; then
+            sudo -n /usr/sbin/qm shutdown 102
+          fi
+          test "$(sudo -n /usr/sbin/qm status 102)" = "status: stopped"
+          echo VM102_GRACEFULLY_STOPPED=YES
+          test "$(findmnt -n -o SOURCE --mountpoint /mnt/ssd4-repair)" = /dev/loop0
+          sudo -n /usr/bin/qemu-img info -U --output=json /mnt/ssd4-repair/repair.qcow2 | python3 -c 'import json,os,sys;d=json.load(sys.stdin);assert d["format"]=="qcow2";assert os.path.realpath(d["backing-filename"])=="/dev/sdb1";assert d["virtual-size"]==2048407149568'
+          pid=$(cat /sys/class/block/nbd0/pid)
+          sudo -n /usr/bin/cat "/proc/$pid/cmdline" | tr '\0' '\n' | grep -Fxq /mnt/ssd4-repair/repair.qcow2
+          sync
+          sudo -n /usr/bin/qemu-nbd --disconnect /dev/nbd0
           for n in $(seq 1 10); do
-            if ! mountpoint -q /mnt/ssd4-verified; then break; fi
+            if test "$(cat /sys/class/block/nbd0/size)" = 0; then break; fi
             sleep 1
           done
-          if mountpoint -q /mnt/ssd4-verified; then
-            test "$(findmnt -n -o SOURCE --mountpoint /mnt/ssd4-verified)" = /dev/nbd0
-            sudo -n /usr/bin/umount /mnt/ssd4-verified
-          fi
-          ! mountpoint -q /mnt/ssd4-verified
-          echo OVERLAY_UNMOUNTED=YES
+          test "$(cat /sys/class/block/nbd0/size)" = 0
+          echo NBD_DISCONNECTED=YES
+          sudo -n /usr/bin/umount /mnt/ssd4-repair
+          ! mountpoint -q /mnt/ssd4-repair
+          echo RECOVERY_WORKSPACE_UNMOUNTED=YES
           sync
-          python3 - <<'PY'
-          from pathlib import Path
-          import json
-          w=Path.home()/'.local/state/ssd4-recovery'
-          p=w/'residual-plan.json'
-          if p.exists():
-              groups=json.loads(p.read_text())
-              verified=[g for g in groups if g['state']=='VERIFIED']
-              print('VERIFIED_ARCHIVES',len(verified),'VERIFIED_GIB',round(sum(g['logical'] for g in verified)/2**30,3))
-              print('INCOMPLETE_ARCHIVES',sum(g['state']=='WRITING' for g in groups))
-          PY
-          echo VIRTUAL_MACHINE_STATUS
-          sudo -n /usr/sbin/qm status 100
-          sudo -n /usr/sbin/qm status 101
-          sudo -n /usr/sbin/qm status 102 || true
-          echo SHUTDOWN_CAPABILITY
-          for c in /usr/sbin/poweroff /usr/sbin/shutdown; do
-            if test -x "$c" && sudo -n -l "$c" >/dev/null 2>&1; then echo "AUTHORIZED $c"; fi
-          done
-          if sudo -n -l /usr/bin/systemctl poweroff >/dev/null 2>&1; then echo SYSTEMCTL_POWEROFF_AUTHORIZED=YES; fi
-          if sudo -n -l /usr/sbin/qm shutdown 102 >/dev/null 2>&1; then echo VM102_SHUTDOWN_AUTHORIZED=YES; fi
-          if sudo -n -l /usr/bin/qemu-nbd --disconnect /dev/nbd0 >/dev/null 2>&1; then echo NBD_DISCONNECT_AUTHORIZED=YES; fi
-          if sudo -n -l /usr/bin/umount /mnt/ssd4-repair >/dev/null 2>&1; then echo OVERLAY_WORKSPACE_UNMOUNT_AUTHORIZED=YES; fi
-          if sudo -n -l /usr/bin/umount /mnt/immich-backup >/dev/null 2>&1; then echo HDD_UNMOUNT_AUTHORIZED=YES; fi
+          sudo -n /usr/bin/umount /mnt/immich-backup
+          ! mountpoint -q /mnt/immich-backup
+          echo BACKUP_HDD_UNMOUNTED=YES
+          sync
+          echo SAFE_TO_POWEROFF=YES
           REMOTE
-          systemctl --user stop ssd4-residual-backup
-          systemctl --user show ssd4-residual-backup -p SubState -p Result -p MainPID
-          umask 077
-          "${SSH[@]}" 'cat "$HOME/.local/state/ssd4-recovery/residual-plan.json"' > "$W/residual-plan.snapshot"
-          python3 -m json.tool "$W/residual-plan.snapshot" >/dev/null
-          mv "$W/residual-plan.snapshot" "$W/residual-plan-tower.json"
-          echo PRIVATE_MANIFEST_REPLICATED=YES
+          "${SSH[@]}" 'sudo -n /usr/sbin/poweroff' || rc=$?
+          echo "POWEROFF_REQUEST_SENT rc=${rc:-0}"
+          # Verify that the host becomes unreachable in two successive checks.
+          offline=0
+          for n in $(seq 1 30); do
+            if ping -c 1 -W 2 192.168.0.201 >/dev/null 2>&1 || ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=3 joshan@TowerPC.Tailor 'true' >/dev/null 2>&1; then
+              offline=0
+            else
+              offline=$((offline+1))
+              if test "$offline" -ge 2; then echo TOWER_OFFLINE=YES; exit 0; fi
+            fi
+            sleep 3
+          done
+          echo TOWER_STILL_REACHABLE
+          exit 1
