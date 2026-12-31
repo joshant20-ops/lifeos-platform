@@ -33,3 +33,5 @@ jobs:
           sudo -n /usr/sbin/smartctl -l selftest "$D" | tail -7
           sudo -n /usr/sbin/smartctl -H -A "$D" | grep -E 'overall-health|Reallocated_Sector_Ct|Current_Pending_Sector|Offline_Uncorrectable|UDMA_CRC_Error_Count|Temperature_Celsius|Power_On_Hours'
           REMOTE
+
+# Status readback 2026-12-31 13:10 UTC
