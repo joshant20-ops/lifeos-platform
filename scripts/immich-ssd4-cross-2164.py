@@ -147,7 +147,10 @@ def controller():
                             # A same-owner match would have been first; don't re-read other owners unnecessarily.
                             break
                         if options and target is None:status='NAS_CHANGED_OR_UNREADABLE'
-                    db.execute('UPDATE jobs SET status=?,digest=?,nas_path=? WHERE path=?',(status,h,target,p))
+                    if old=='VERIFIED' and status=='MATCH_RETAINED_PRUNE_ACK_UNKNOWN':
+                        db.execute('UPDATE jobs SET status=? WHERE path=?',(status,p))
+                    else:
+                        db.execute('UPDATE jobs SET status=?,digest=?,nas_path=? WHERE path=?',(status,h,target,p))
                 db.commit()
                 send({'op':'prune','matches':matches});ack=recv()
                 if set(ack)!=set(str(i) for i,h in matches):raise RuntimeError('prune acknowledgement shape')
