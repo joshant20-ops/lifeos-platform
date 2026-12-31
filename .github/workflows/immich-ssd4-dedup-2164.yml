@@ -51,3 +51,13 @@ jobs:
           sudo -n /usr/sbin/qm status 100
           sudo -n /usr/sbin/qm status 101
           REMOTE
+          # Destination capability check; no production writes.
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'DESTCHECK'
+          set -Eeuo pipefail
+          echo HDD_CAPACITY_BYTES
+          df -B1 --output=avail /mnt/immich-backup
+          if test -w /mnt/immich-backup; then echo HDD_WRITE_ACCESS=YES; else echo HDD_WRITE_ACCESS=NO; fi
+          findmnt -n --mountpoint /mnt/immich-backup -o SOURCE,FSTYPE,OPTIONS
+          command -v tar python3 rsync
+          if sudo -n -l /usr/bin/mount -t ext4 -o ro,noload,nosuid,nodev,noexec /dev/nbd0 /mnt/ssd4-verified >/dev/null 2>&1; then echo READ_ONLY_MOUNT_ALLOWED=YES; else echo READ_ONLY_MOUNT_ALLOWED=NO; fi
+          DESTCHECK
