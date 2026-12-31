@@ -44,3 +44,10 @@ jobs:
               print('VERIFIED_FILES_PRESENT',sum((Path('/mnt/immich-backup/SSD4-Residual-20261231')/g['archive']).is_file() and (Path('/mnt/immich-backup/SSD4-Residual-20261231')/g['archive']).stat().st_size==g['stored'] for g in verified))
           PY
           REMOTE
+          # Preserve the private verified archive manifest on Pi5 as well.
+          umask 077
+          if ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'test -s "$HOME/.local/state/ssd4-recovery/residual-plan.json" && cat "$HOME/.local/state/ssd4-recovery/residual-plan.json"' > "$W/residual-plan.snapshot"; then
+            python3 -m json.tool "$W/residual-plan.snapshot" >/dev/null
+            mv "$W/residual-plan.snapshot" "$W/residual-plan-tower.json"
+            echo PRIVATE_MANIFEST_REPLICATED=YES
+          fi
