@@ -53,9 +53,9 @@ run_selftest() {
         sleep 60
     done
     sudo -n /usr/sbin/smartctl -l selftest "$D" > "$W/smart-$kind-result.log"
-    grep -E "^# *1 +\${label} +offline +Completed without error" "$W/smart-$kind-result.log"
+    grep -E "^# *1 +${label} +offline +Completed without error" "$W/smart-$kind-result.log"
     smart_health "$W/smart-$kind-health.log"
-    echo "SMART_\${kind}_PASS=YES"
+    echo "SMART_${kind}_PASS=YES"
 }
 guard
 test ! -e "$W/qualification-started"
