@@ -1,0 +1,53 @@
+name: SSD4 reallocation preflight (#2164)
+on:
+  push:
+    branches: [diag/immich-ssd4-readonly-2164]
+    paths: ['.github/workflows/immich-ssd4-dedup-2164.yml']
+permissions: {}
+concurrency:
+  group: lifeos-pi5-control
+  cancel-in-progress: false
+jobs:
+  status:
+    runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
+    timeout-minutes: 3
+    steps:
+      - name: Verify remaining data and available independent storage
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$(hostname -s)" = Docker
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          W="$HOME/.local/state/ssd4-recovery"
+          systemctl --user show ssd4-dedup-v2 -p SubState -p Result
+          systemctl --user show ssd4-cross-v1 -p SubState -p Result || true
+          df -h /mnt/synology /mnt/synology-backups
+          python3 - <<'PY'
+          import sqlite3
+          from pathlib import Path
+          w=Path.home()/'.local/state/ssd4-recovery'
+          db=sqlite3.connect((w/'dedup-v2.sqlite').as_uri()+'?mode=ro',uri=True)
+          print('MATCH',db.execute("SELECT count(*),sum(size) FROM results WHERE status='REMOVED_OVERLAY'").fetchone())
+          db=sqlite3.connect((w/'mismatch-archive.sqlite').as_uri()+'?mode=ro',uri=True)
+          print('ARCHIVED',db.execute("SELECT count(*),sum(size) FROM archive WHERE status='COPIED_VERIFIED_REMOVED_OVERLAY'").fetchone())
+          PY
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          test "$(hostname -s)" = TowerPC
+          echo DISKS
+          lsblk -e 7 -d -o NAME,SIZE,MODEL,RO,TRAN
+          echo PARTITIONS
+          lsblk -e 7 -o NAME,SIZE,RO,FSTYPE,MOUNTPOINTS
+          echo RECOVERY_CAPACITY
+          df -h /mnt/immich-backup /mnt/ssd4-repair /
+          echo RECOVERY_PROTECTION
+          test "$(readlink -f /dev/disk/by-id/ata-P3-2TB_9P50427000681)" = /dev/sdb
+          test "$(cat /sys/class/block/sdb/ro)" = 1
+          test "$(cat /sys/class/block/sdb1/ro)" = 1
+          echo PHYSICAL_READ_ONLY=YES
+          findmnt -n --mountpoint /mnt/ssd4-verified || true
+          sudo -n /usr/sbin/dumpe2fs -h /dev/nbd0 2>/dev/null | grep -E '^Filesystem state:|^Block count:|^Free blocks:|^Block size:'
+          echo VMS
+          sudo -n /usr/sbin/qm status 100
+          sudo -n /usr/sbin/qm status 101
+          REMOTE
