@@ -22,18 +22,39 @@ jobs:
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'REMOTE'
           set -Eeuo pipefail
           test "$(hostname -s)" = TowerPC
-          echo PHYSICAL_DISKS
-          lsblk -d -e 7,11,43 -o NAME,SIZE,MODEL,SERIAL,TRAN,RO
-          echo DISK_LAYOUT
-          lsblk -e 7,11,43 -o NAME,SIZE,FSTYPE,LABEL,RO,MOUNTPOINTS
-          echo USB_DEVICE_LINKS
-          find /dev/disk/by-id -maxdepth 1 -type l -name 'usb-*' -printf '%f -> %l\n'
-          echo EXISTING_RECOVERY
-          systemctl show immich-media-recovery.service -p ActiveState -p SubState -p Result -p ExecStart
+          D=/dev/disk/by-id/usb-JMicron_Tech_DD5641988389C-0:0
+          P="$D-part1"
+          B=/dev/disk/by-id/ata-WDC_WD1005FBYZ-01YCBB2_WD-WMC6M0H9UJ18-part1
+          test -b "$D" && test -b "$P"
+          test "$(lsblk -dn -o SERIAL "$D" | xargs)" = 001564
+          test "$(lsblk -dn -o TRAN "$D" | xargs)" = usb
+          test "$(lsblk -dn -o LABEL "$P" | xargs)" = MediaPool
+          test -z "$(lsblk -nr -o MOUNTPOINTS "$D" | tr -d '[:space:]')"
+          echo VM_STATUS
+          sudo -n /usr/sbin/qm status 100 && sudo -n /usr/sbin/qm status 101
+          echo POOL_STATUS
+          sudo -n /usr/sbin/zpool list
+          echo PROTECTION
+          if sudo -n -l /usr/sbin/blockdev --setro "$D" >/dev/null 2>&1 && sudo -n -l /usr/sbin/blockdev --setro "$P" >/dev/null 2>&1; then
+            sudo -n /usr/sbin/blockdev --setro "$D"
+            sudo -n /usr/sbin/blockdev --setro "$P"
+          else
+            echo EXACT_READ_ONLY_COMMANDS_NOT_AUTHORISED
+          fi
+          lsblk -o NAME,RO,SIZE,FSTYPE,LABEL "$D"
+          echo EXISTING_SCRIPT
+          if sudo -n -l /usr/bin/cat /usr/local/sbin/immich-media-recovery >/dev/null 2>&1; then
+            sudo -n /usr/bin/cat /usr/local/sbin/immich-media-recovery
+          else
+            echo SCRIPT_READ_NOT_AUTHORISED
+          fi
+          systemctl cat immich-media-recovery.service
+          echo BACKUP_HDD
+          lsblk -o NAME,SIZE,RO,FSTYPE,LABEL,MOUNTPOINTS "$B"
           findmnt -n --mountpoint /mnt/immich-backup || true
-          sudo -n /usr/sbin/zpool list || true
-          echo RECOVERY_SCRIPT
-          if test -r /usr/local/sbin/immich-media-recovery; then cat /usr/local/sbin/immich-media-recovery; else ls -l /usr/local/sbin/immich-media-recovery; fi
-          echo KERNEL_USB_ACTIVITY
-          sudo -n /usr/bin/dmesg -T | grep -Ei 'usb [0-9]|uas|scsi host|\[sd[a-z]+\]|I/O error' | tail -20 || true
+          echo PERMITTED_FIXED_OPERATIONS
+          for cmd in "/usr/sbin/zdb -l $P" "/usr/sbin/zpool import -d $P" "/usr/sbin/zpool import -N -o readonly=on -R /mnt/recovery -d $P MediaPool" "/usr/bin/mount -t ntfs3 $B /mnt/immich-backup" "/usr/bin/systemctl start immich-media-recovery.service"; do
+            read -r -a argv <<< "$cmd"
+            if sudo -n -l "${argv[@]}" >/dev/null 2>&1; then printf 'ALLOWED %s\n' "$cmd"; else printf 'UNAVAILABLE %s\n' "$cmd"; fi
+          done
           REMOTE
