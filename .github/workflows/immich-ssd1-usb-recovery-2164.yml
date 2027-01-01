@@ -19,6 +19,7 @@ jobs:
           test "$(hostname -s)" = Docker
           W="$HOME/.local/state/ssd4-recovery"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          date -Is
           python3 "$W/immich-transfer-status.py" || true
           systemctl --user show immich-nas-hash-batch immich-synology-media-v3 immich-synology-homes-v4 immich-synology-shared-queue -p Id -p SubState -p Result
           tail -5 "$W/nas-local-hash-batch.log"
