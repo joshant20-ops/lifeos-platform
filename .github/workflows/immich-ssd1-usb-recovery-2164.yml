@@ -1,4 +1,4 @@
-name: Immich restore source and TrueNAS SSH identity preparation (#2164)
+name: Confirmed TrueNAS management and live storage status (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -10,37 +10,33 @@ concurrency:
 jobs:
   inspect:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 3
+    timeout-minutes: 2
     steps:
-      - name: Inventory restore sources and record untrusted public host fingerprint for out-of-band confirmation
+      - name: Pin verified TrueNAS host key and test existing authorized SSH access
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
           umask 077
           W="$HOME/.local/state/ssd4-recovery"
-          mkdir -p "$W"
-          ping -c 1 -W 2 192.168.0.205 >/dev/null
-          ip neigh show 192.168.0.205 | grep -iF 'bc:24:11:ef:3b:09'
-          echo UNTRUSTED_PUBLIC_HOST_FINGERPRINT
-          ssh-keyscan -T 5 -t ed25519 192.168.0.205 > "$W/truenas-hostkey-unverified" 2>/dev/null
-          ssh-keygen -lf "$W/truenas-hostkey-unverified"
-          echo NAS_PHOTO_SOURCE
-          mountpoint -q /mnt/synology
-          df -h /mnt/synology
-          if sudo -n /usr/bin/wc -l /var/lib/immich-recovery/synology-sha1.txt; then :; else echo INVENTORY_NOT_READABLE; fi
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'REMOTE'
-          set -Eeuo pipefail
-          test "$(hostname -s)" = TowerPC
-          test "$(sudo -n /usr/sbin/qm status 101)" = 'status: stopped'
-          B=/mnt/immich-backup
-          test "$(findmnt -n -o SOURCE -M "$B")" = "$(readlink -f /dev/disk/by-id/ata-WDC_WD1005FBYZ-01YCBB2_WD-WMC6M0H9UJ18-part1)"
-          df -h "$B"
-          R="$B/Immich-Media-Recovery"
-          echo RECOVERED_MEDIA_TOTAL
-          sudo -n /usr/bin/du -sh "$R"
-          echo RECOVERED_MEDIA_FILE_COUNT
-          sudo -n /usr/bin/find "$R" -xdev -type f -printf '.' | wc -c
-          echo RECOVERED_TOP_LEVEL_DIRECTORIES
-          sudo -n /usr/bin/find "$R" -mindepth 1 -maxdepth 2 -type d -printf '%P\n' | head -40
-          REMOTE
+          H=192.168.0.205
+          test -s "$W/truenas-hostkey-unverified"
+          expected='SHA256:DTPgZ6RMxRJg7KWwdM9iJXoIrjImjWJ9bpnFwkXreUw'
+          test "$(ssh-keygen -lf "$W/truenas-hostkey-unverified" | awk '{print $2}')" = "$expected"
+          ping -c 1 -W 2 "$H" >/dev/null
+          ip neigh show "$H" | grep -iF 'bc:24:11:ef:3b:09'
+          cp "$W/truenas-hostkey-unverified" "$W/truenas-known-hosts"
+          echo VERIFIED_HOST_KEY_PINNED
+          if ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 "truenas_admin@$H" 'hostname -s; id -un; sudo -n zpool status MediaPool4TB; sudo -n zfs list -r MediaPool4TB'; then
+            echo EXISTING_AUTHENTICATED_ACCESS
+          else
+            echo EXISTING_SSH_ACCESS_UNAVAILABLE
+            # Create a dedicated task key locally only; no account or permissions changed.
+            KEY="$W/truenas-immich-recovery"
+            if ! test -f "$KEY"; then
+              ssh-keygen -q -t ed25519 -N '' -C 'pi5-immich-recovery' -f "$KEY"
+            fi
+            test -s "$KEY.pub"
+            echo DEDICATED_PUBLIC_KEY_FOR_OPERATOR_AUTHORIZATION
+            cat "$KEY.pub"
+          fi
