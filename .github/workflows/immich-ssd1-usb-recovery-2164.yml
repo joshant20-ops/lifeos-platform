@@ -12,18 +12,51 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Verify expanded media queue and mixed share inventory
+      - name: Pause waiting queues and measure mixed document folders without modifying original files
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
           W="$HOME/.local/state/ssd4-recovery"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          echo "===== TRANSFER QUEUE ====="
-          systemctl --user show immich-synology-media-v3 immich-synology-homes-v4 immich-synology-shared-queue -p Id -p SubState -p Result
+          # Stop only the waiting queues, not the active personal photo transfer.
+          for u in immich-synology-shared-queue immich-synology-homes-v4; do
+            case "$u" in
+              immich-synology-shared-queue) grep -q '^WAITING_FOR_HOME_MEDIA_COPY ' "$W/shared-photo-queue.log"; ! grep -q '^HOME_JOBS_STOPPED ' "$W/shared-photo-queue.log";;
+              immich-synology-homes-v4) grep -q '^WAITING_FOR_INITIAL_MEDIA_COPY ' "$W/homes-media-restore.log"; ! grep -q '^HOME_MEDIA_COPY_STARTED ' "$W/homes-media-restore.log";;
+            esac
+            systemctl --user stop "$u"
+            test "$(systemctl --user show "$u" -p MainPID --value)" = 0
+          done
+          echo "===== PERSONAL COPY ====="
+          systemctl --user show immich-synology-media-v3 -p SubState -p Result
           tr '\r' '\n' < "$W/nas-restore-media.log" | tail -1
           echo
-          df -h "$W/new-nfs"
-          echo "===== MIXED SHARE INVENTORY ====="
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n qm guest exec 101 --timeout 25 -- /bin/bash -c "systemctl show immich-mixed-share-inventory -p SubState -p Result; cat /var/lib/immich-recovery/mixed-share-inventory.log"'
+          echo "===== MIXED DIRECTORY METADATA ====="
+          sudo -n /usr/bin/python3 - <<'PY'
+          import os, collections, pathlib
+          p='/var/lib/immich-recovery/nas-sizes-v2.dat'
+          media=set(b'avif bmp gif heic heif jp2 j2k jfif jpeg jpg jpe insp jxl mpo png psd raw rw2 svg tif tiff webp 3gp 3gpp avi flv m4v mkv mts m2ts m2t ts mp4 insv mpg mpe mpeg mxf mov webm wmv arw cr2 cr3 dng nef nrw orf pef raf sr2 srf srw x3f 3fr erf kdc dcr mef mos mrw rwl iiq bay ciff crw'.split())
+          docs=set(b'pdf doc docx docm dot dotx odt rtf txt xls xlsx xlsm ods csv ppt pptx odp pages numbers key epub djvu xps one msg eml html htm md tex wps'.split())
+          root=b'/mnt/synology/'
+          dirs=set(); records=[]
+          for row in open(p,'rb').read().split(b'\0'):
+              if not row:continue
+              s,path=row.split(b'\t',1)
+              if not path.startswith(root):continue
+              parts=path[len(root):].split(b'/')
+              if any(x.startswith(b'.') or x in (b'@eaDir',b'@tmp',b'#recycle') for x in parts):continue
+              if parts[0] not in (b'Joshan',b'Arpana',b'Preanka',b'Bharat',b'admin'):continue
+              ext=os.path.splitext(path)[1][1:].lower()
+              if ext in docs:dirs.add(os.path.dirname(path))
+              if ext in media:records.append((int(s),path))
+          counts=collections.defaultdict(lambda:[0,0,0,0])
+          for n,path in records:
+              k=path[len(root):].split(b'/')[0].decode()
+              if path.startswith(root+b'Joshan/Photos/'):k='Joshan/Photos'
+              c=counts[k];c[0]+=1;c[1]+=n
+              if os.path.dirname(path) in dirs:c[2]+=1;c[3]+=n
+          for k,v in sorted(counts.items()):print(f'{k}: total media {v[0]:,}, {v[1]/2**30:.2f} GiB; directly mixed {v[2]:,}, {v[3]/2**30:.2f} GiB')
+          print('Number of directory paths containing document extensions:',len(dirs))
+          PY
           
