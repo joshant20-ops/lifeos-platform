@@ -12,7 +12,7 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Check media-only transfer and identify guest NFS client
+      - name: Check media-copy status and independent backup capacity before any source retirement
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -20,11 +20,13 @@ jobs:
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           W="$HOME/.local/state/ssd4-recovery"
           systemctl --user show immich-synology-media-v3 -p SubState -p Result -p MainPID
-          tr '\r' '\n' < "$W/nas-restore-media.log" | grep -E 'MEDIA_|[0-9]+%|rsync error|FAILED_LINE' | tail -3 || true
+          tr '\r' '\n' < "$W/nas-restore-media.log" | grep -E 'MEDIA_|[0-9]+%|rsync error|FAILED_LINE|Total file size' | tail -4 || true
+          df -h /mnt/synology "$W/new-nfs"
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
           set -Eeuo pipefail
           test "$(hostname -s)" = TowerPC
-          test "$(qm status 101)" = 'status: running'
-          qm agent 101 network-get-interfaces
-          qm guest exec 101 -- /bin/bash -c 'test ! -e /etc/immich-recovery/allow-start && ! systemctl is-active --quiet docker.service && ! systemctl is-active --quiet docker.socket && ! systemctl is-active --quiet immich.service && echo MAINTENANCE_HOLD_ACTIVE && getent hosts truenas.lan && findmnt -rn -M /mnt/immich || test ! -e /etc/immich-recovery/allow-start'
+          test "$(findmnt -n -o SOURCE -M /mnt/immich-backup)" = "$(readlink -f /dev/disk/by-id/ata-WDC_WD1005FBYZ-01YCBB2_WD-WMC6M0H9UJ18-part1)"
+          df -B1 --output=source,size,used,avail,target /mnt/immich-backup
+          qm status 101
+          qm guest exec 101 -- /bin/bash -c 'test ! -e /etc/immich-recovery/allow-start && ! systemctl is-active --quiet docker.service && ! systemctl is-active --quiet docker.socket && ! systemctl is-active --quiet immich.service && echo MAINTENANCE_HOLD_ACTIVE'
           REMOTE
