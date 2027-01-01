@@ -12,7 +12,7 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Switch only Immich server and inference to local CPU runtime
+      - name: Verify Immich API, database, original-media reads, service and LAN access
         shell: bash
         run: |
           set -eu
@@ -23,43 +23,56 @@ jobs:
           set -Eeuo pipefail
           test "$(hostname -s)" = ImmichDebian12VM
           /usr/local/sbin/immich-recovery-mount-guard
-          findmnt -n -o OPTIONS -M /mnt/immich/import-synology | grep -Eq '(^|,)ro(,|$)'
-          cd /opt/immich
-          W=/var/lib/immich-recovery
-          test -s "$W/docker-compose.before-cpu.yml"
-          cp -a "$W/docker-compose.before-cpu.yml" docker-compose.yml
-          docker info --format 'DefaultRuntime={{.DefaultRuntime}} Runtimes={{json .Runtimes}}' | cut -c1-500
-          for img in ghcr.io/immich-app/immich-server:release ghcr.io/immich-app/immich-machine-learning:release ghcr.io/immich-app/immich-machine-learning:release-cuda; do
-              docker image inspect "$img" --format '{{.Id}} version={{index .Config.Labels "org.opencontainers.image.version"}}'
+          test -z "$(findmnt -n -o TARGET -M /mnt/immich/import-synology || true)"
+          echo ==== CONTAINER_STATUS ====
+          docker ps -a --format '{{.Names}} {{.Status}}'
+          for i in $(seq 1 18); do
+              if curl -fsS --max-time 3 http://127.0.0.1:2283/api/server/ping >/dev/null 2>&1; then break; fi
+              sleep 3
           done
+          echo ==== API ====
+          curl -fsS --max-time 5 http://127.0.0.1:2283/api/server/ping; echo
+          curl -fsS --max-time 5 http://127.0.0.1:2283/api/server/version; echo
+          curl -fsS --max-time 5 -o /dev/null -w 'Web UI HTTP %{http_code}\n' http://127.0.0.1:2283/
+          echo ==== CONTAINER_HEALTH ====
+          for c in immich_server immich_machine_learning immich_postgres immich_redis; do
+              docker inspect "$c" --format '{{.Name}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}} restarts={{.RestartCount}}'
+          done
+          docker inspect immich_server | python3 -c 'import json,sys; j=json.load(sys.stdin)[0]; m={x["Destination"]:x for x in j["Mounts"]}; assert m["/import-synology"]["Source"]=="/mnt/immich/Shared" and not m["/import-synology"]["RW"]; assert m["/data"]["Source"]=="/mnt/immich/library" and m["/data"]["RW"]; print("PRIVATE_STAGING_ISOLATED")'
+          echo ==== DATABASE ====
+          docker exec immich_postgres sh -c 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"; psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT count(*) FROM asset"'
+          echo ==== READ_ORIGINALS_INSIDE_CONTAINER ====
           python3 - <<'PY'
-          import pathlib
-          p=pathlib.Path('docker-compose.yml')
-          s=p.read_text()
-          for key in ('immich-server','immich-machine-learning'):
-              needle='  '+key+':\n'
-              assert s.count(needle)==1
-              s=s.replace(needle,needle+'    runtime: runc\n')
-          old='ghcr.io/immich-app/immich-machine-learning:${IMMICH_VERSION:-release}-cuda'
-          assert s.count(old)==1
-          s=s.replace(old,old.removesuffix('-cuda'))
-          # Remove CUDA injection requests; preserve all unrelated environment settings.
-          s=s.replace('NVIDIA_VISIBLE_DEVICES=all','NVIDIA_VISIBLE_DEVICES=void')
-          p.write_text(s)
+          import pathlib,json,hashlib,subprocess
+          w=pathlib.Path('/var/lib/immich-recovery/pg-audit')
+          root=pathlib.Path('/mnt/immich/Shared')
+          found=0
+          for j in map(json.loads,(w/'assets.jsonl').open()):
+              if j['deleted'] or not j['external']:continue
+              p=pathlib.PurePosixPath(j['path'])
+              if p.parts[:2]!=('/','import-synology') or '..' in p.parts:continue
+              q=root.joinpath(*p.parts[2:])
+              try:
+                  if not q.is_file() or not 0<q.stat().st_size<8*1024**2:continue
+                  expected=hashlib.sha256(q.read_bytes()).hexdigest()
+                  data=subprocess.check_output(['docker','exec','immich_server','sha256sum','--',str(p)],timeout=15).decode().split()[0]
+                  assert data==expected
+                  found+=1
+                  if found==5:break
+              except FileNotFoundError:continue
+          print(f'EXTERNAL_ORIGINAL_READ_AND_HASH_MATCHES={found}')
+          assert found==5
           PY
-          docker compose config --quiet
-          docker compose config --format json | python3 -c 'import json,sys; s=json.load(sys.stdin)["services"]; assert s["immich-server"]["runtime"]==s["immich-machine-learning"]["runtime"]=="runc"; assert s["immich-machine-learning"]["image"]=="ghcr.io/immich-app/immich-machine-learning:release"; print("CPU_CONFIG_VALID")'
-          docker compose up -d --no-deps --pull never --force-recreate immich-server immich-machine-learning
-          docker inspect immich_server | python3 -c 'import json,sys; j=json.load(sys.stdin)[0]; m={x["Destination"]:x for x in j["Mounts"]}; assert m["/import-synology"]["Source"]=="/mnt/immich/Shared" and not m["/import-synology"]["RW"]; assert m["/data"]["Source"]=="/mnt/immich/library" and m["/data"]["RW"]; print("SERVER_MOUNTS_VERIFIED"); assert j["HostConfig"]["Runtime"]=="runc"'
-          umount /mnt/immich/import-synology
-          for unit in docker.service immich.service; do
-              rm "/etc/systemd/system/$unit.d/97-immich-private-staging-transition.conf"
-          done
-          systemctl daemon-reload
-          echo PRIVATE_STAGING_NOT_EXPOSED
-          docker ps -a --format '{{.Names}} {{.Status}} {{.Ports}}'
+          echo ==== PERSISTENT_START ====
+          systemctl show immich.service -p UnitFileState -p ActiveState -p SubState -p WorkingDirectory --no-pager
+          systemctl show docker.service -p UnitFileState -p ActiveState
+          echo ==== STORAGE ====
+          df -h /mnt/immich
           GUEST
           )
-          result=$(qm guest exec 101 --timeout 100 -- /bin/bash -c "$script")
+          result=$(qm guest exec 101 --timeout 110 -- /bin/bash -c "$script")
           printf '%s\n' "$result" | python3 -c 'import json,sys; j=json.load(sys.stdin); print(j.get("out-data","")); print(j.get("err-data","")); assert j.get("exitcode")==0'
           REMOTE
+          echo ==== PI5_LAN_TEST ====
+          curl -fsS --max-time 8 http://192.168.0.81:2283/api/server/ping; echo
+          curl -fsS --max-time 8 -o /dev/null -w 'Web UI HTTP %{http_code}\n' http://192.168.0.81:2283/
