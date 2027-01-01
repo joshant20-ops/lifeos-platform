@@ -26,8 +26,8 @@ jobs:
           findmnt -n -o OPTIONS -M /mnt/immich/import-synology | grep -Eq '(^|,)ro(,|$)'
           cd /opt/immich
           W=/var/lib/immich-recovery
-          test ! -e "$W/docker-compose.before-cpu.yml"
-          cp -a docker-compose.yml "$W/docker-compose.before-cpu.yml"
+          test -s "$W/docker-compose.before-cpu.yml"
+          cp -a "$W/docker-compose.before-cpu.yml" docker-compose.yml
           docker info --format 'DefaultRuntime={{.DefaultRuntime}} Runtimes={{json .Runtimes}}' | cut -c1-500
           for img in ghcr.io/immich-app/immich-server:release ghcr.io/immich-app/immich-machine-learning:release ghcr.io/immich-app/immich-machine-learning:release-cuda; do
               docker image inspect "$img" --format '{{.Id}} version={{index .Config.Labels "org.opencontainers.image.version"}}'
@@ -44,7 +44,7 @@ jobs:
           assert s.count(old)==1
           s=s.replace(old,old.removesuffix('-cuda'))
           # Remove CUDA injection requests; preserve all unrelated environment settings.
-          s=''.join(line for line in s.splitlines(keepends=True) if not any(x in line for x in ('NVIDIA_VISIBLE_DEVICES=','NVIDIA_DRIVER_CAPABILITIES=')))
+          s=s.replace('NVIDIA_VISIBLE_DEVICES=all','NVIDIA_VISIBLE_DEVICES=void')
           p.write_text(s)
           PY
           docker compose config --quiet
