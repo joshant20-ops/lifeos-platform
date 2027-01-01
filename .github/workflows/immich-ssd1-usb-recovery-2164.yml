@@ -12,47 +12,50 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Locate existing shared GPU machine-learning endpoint without changing host
+      - name: Native app migration preflight (read-only)
         shell: bash
         run: |
-          set -eu
+          set -Eeuo pipefail
           test "$(hostname -s)" = Docker
+          W="$HOME/.local/state/ssd4-recovery"
+          echo ==== TRANSFERS ====
+          systemctl --user list-units --type=service --all --no-pager --plain | grep -E 'immich|ssd4' | cut -c1-180 || true
+          echo ==== TRUENAS ====
+          ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'sudo -n bash -s' <<'NAS'
+          set -Eeuo pipefail
+          midclt call system.version
+          zpool status MediaPool4TB
+          zfs list -r -o name,used,avail,mountpoint MediaPool4TB
+          echo ==== APPS ====
+          midclt call docker.config | python3 -c 'import json,sys; j=json.load(sys.stdin); print({k:j.get(k) for k in ("pool","dataset","enable_image_updates","nvidia")})'
+          midclt call app.query | python3 -c 'import json,sys; print([(x.get("name"),x.get("state"),x.get("version"),x.get("human_version")) for x in json.load(sys.stdin)])'
+          midclt call catalog.get_app_details immich '{"train":"community"}' | python3 -c 'import json,sys; d=json.load(sys.stdin); print({k:d.get(k) for k in ("healthy","latest_version","latest_app_version","location","healthy_error")}); print("VERSIONS",[(k,v.get("app_version"),v.get("healthy"),v.get("supported")) for k,v in d.get("versions",{}).items()][:120])'
+          echo ==== NAS CAPACITY ====
+          free -h
+          df -h /mnt/MediaPool4TB/Immich
+          stat -c '%a %u:%g %n' /mnt/MediaPool4TB/Immich/{library,Shared,import-synology}
+          NAS
+          echo ==== PROXMOX + IMMICH ====
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
           set -eu
           test "$(hostname -s)" = TowerPC
-          echo ==== HOST GPU AND RUNTIME ====
-          for c in docker podman nvidia-container-cli nvidia-ctk ctr ollama; do command -v "$c" || true; done
-          systemctl list-unit-files --no-pager --plain | grep -Ei 'immich|gpu|ollama|docker|containerd|lifeos.*ai' | cut -c1-180 || true
-          if command -v docker >/dev/null && systemctl is-active --quiet docker; then
-              docker ps -a --format '{{.Names}} {{.Image}} {{.Status}} {{.Ports}}' | grep -Ei 'immich|gpu|ollama' || true
-              docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | grep -Ei 'immich|cuda' || true
-              docker info --format 'Docker root={{.DockerRootDir}} default runtime={{.DefaultRuntime}}'
-          fi
-          echo ==== CONTAINER INVENTORY ====
-          pct list
-          echo ==== EXPECTED LISTENERS ====
-          ss -lntp | grep -E ':(3003|11434|18114|3004|13003)\b' | cut -c1-200 || true
-          echo ==== HOST DISK ====
-          df -h / /var/lib /mnt/immich-backup
-          echo ==== GPU WORKLOAD ====
-          nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu --format=csv,noheader
-          ollama ps || true
-          echo ==== POTENTIAL ML SERVICE LOCATIONS ====
-          find /opt /etc/systemd/system /usr/local/sbin -maxdepth 4 -iname '*immich*' -print | head -70
-          echo ==== LOCAL ENDPOINT TEST ====
-          for p in 3003 3004 13003; do
-              if curl -fsS --max-time 2 "http://127.0.0.1:$p/ping" >/dev/null 2>&1; then echo "HOST_ML_PING_OK port=$p"; fi
-          done
+          qm list
+          free -h
+          df -h / /mnt/immich-backup
+          systemctl list-units --all --type=service --no-pager --plain | grep -E 'immich|ssd4' | cut -c1-180 || true
           script=$(cat <<'GUEST'
-          set -eu
+          set -Eeuo pipefail
           test "$(hostname -s)" = ImmichDebian12VM
-          docker exec immich_postgres sh -c 'psql -X -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT value-> '\''machineLearning'\''-> '\''urls'\'' FROM system_metadata WHERE key='\''system-config'\'';"'
-          echo ==== GPU ENDPOINT REACHABILITY ====
-          for p in 3003 3004 13003; do
-              if curl -fsS --max-time 2 "http://192.168.0.201:$p/ping" >/dev/null 2>&1; then echo "GUEST_ML_PING_OK port=$p"; fi
-          done
+          /usr/local/sbin/immich-recovery-mount-guard
+          echo ==== LIVE APP ====
+          docker ps --format '{{.Names}} {{.Image}} {{.Status}}'
+          docker inspect immich_server --format '{{range .Mounts}}{{println .Source .Destination .RW}}{{end}}'
+          docker exec immich_postgres sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT version(); SELECT extname, extversion FROM pg_extension ORDER BY 1; SELECT pg_database_size(current_database()); SELECT count(*) FROM asset;"'
+          df -h / /mnt/immich
+          du -sh /opt/immich/postgres
+          systemctl show immich -p ActiveState -p SubState -p UnitFileState
           GUEST
           )
-          result=$(qm guest exec 101 --timeout 45 -- /bin/bash -c "$script")
+          result=$(qm guest exec 101 --timeout 75 -- /bin/bash -c "$script")
           printf '%s\n' "$result" | python3 -c 'import json,sys; j=json.load(sys.stdin); print(j.get("out-data","")); print(j.get("err-data","")); assert j.get("exitcode")==0'
           REMOTE
