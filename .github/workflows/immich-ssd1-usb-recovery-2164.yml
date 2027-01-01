@@ -1,4 +1,4 @@
-name: TrueNAS management reachability (#2164)
+name: TrueNAS existing management access check (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -12,38 +12,33 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 2
     steps:
-      - name: Probe only VM100 known MAC and observed link-local IP
+      - name: Confirm TrueNAS IPv4 and already trusted SSH route
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
-          echo PI_KNOWN_NEIGHBOUR
-          ip neigh show | grep -iF 'bc:24:11:ef:3b:09' || true
-          echo PI_NAME_RESOLUTION
-          getent ahostsv4 truenas truenas-scale truenas.tailor truenas.local || true
+          H=192.168.0.205
+          ping -c 1 -W 2 "$H" >/dev/null
+          ip neigh show "$H" | grep -iF 'bc:24:11:ef:3b:09'
+          echo TRUE_NAS_WEB
+          curl --noproxy '*' -sS --max-time 5 -o /dev/null -w 'HTTP=%{http_code}\n' "http://$H/" || true
+          curl --noproxy '*' -k -sS --max-time 5 -o /dev/null -w 'HTTPS=%{http_code}\n' "https://$H/" || true
+          echo PI_MANAGEMENT
+          if timeout 4 bash -c 'exec 3<>/dev/tcp/192.168.0.205/22'; then echo SSH_PORT_OPEN; else echo SSH_PORT_UNAVAILABLE; fi
+          for host in truenas truenas.lan "$H"; do
+            if ssh-keygen -F "$host" >/dev/null 2>&1; then
+              printf 'Existing trusted SSH host: %s\n' "$host"
+              ssh -G "$host" 2>/dev/null | grep -E '^(user|hostname|port) ' || true
+            fi
+          done
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'REMOTE'
           set -Eeuo pipefail
           test "$(hostname -s)" = TowerPC
-          test "$(sudo -n /usr/sbin/qm status 100)" = 'status: running'
-          test "$(sudo -n /usr/sbin/qm status 101)" = 'status: stopped'
-          sudo -n /usr/sbin/qm config 100 | grep -E '^(net0|serial[0-3]|agent):'
-          V6='fe80::be24:11ff:feef:3b09'
-          echo GUEST_LINK_LOCAL_PING
-          ping -6 -I vmbr0 -c 2 -W 2 "$V6" || true
-          echo GUEST_NEIGHBOUR
-          ip neigh show | grep -iF 'bc:24:11:ef:3b:09' || true
-          echo GUEST_HTTP_REACHABILITY
-          curl --noproxy '*' -g -sS --max-time 6 -o /dev/null -w 'HTTP=%{http_code}\n' "http://[$V6%25vmbr0]/" || true
-          # Reachability only, no credentials or authorization headers.
-          curl --noproxy '*' -g -k -sS --max-time 6 -o /dev/null -w 'HTTPS=%{http_code}\n' "https://[$V6%25vmbr0]/" || true
-          echo TRUSTED_MANAGEMENT_HOST_RECORDS
-          for h in truenas truenas-scale truenas.tailor truenas.local "$V6%vmbr0"; do
-            if ssh-keygen -F "$h" >/dev/null 2>&1; then printf 'Trusted SSH host record: %s\n' "$h"; fi
-          done
-          for ip in $(ip -4 neigh show | awk 'tolower($0) ~ /bc:24:11:ef:3b:09/ {print $1}'); do
-            echo "Observed IPv4: $ip"
-            curl --noproxy '*' -sS --max-time 5 -o /dev/null -w 'HTTP=%{http_code}\n' "http://$ip/" || true
-            curl --noproxy '*' -k -sS --max-time 5 -o /dev/null -w 'HTTPS=%{http_code}\n' "https://$ip/" || true
-            if ssh-keygen -F "$ip" >/dev/null 2>&1; then echo "Trusted SSH host record: $ip"; fi
+          echo TOWER_MANAGEMENT
+          for host in truenas truenas.lan 192.168.0.205; do
+            if ssh-keygen -F "$host" >/dev/null 2>&1; then
+              printf 'Existing trusted SSH host: %s\n' "$host"
+              ssh -G "$host" 2>/dev/null | grep -E '^(user|hostname|port) ' || true
+            fi
           done
           REMOTE
