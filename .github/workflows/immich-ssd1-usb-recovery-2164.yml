@@ -12,35 +12,63 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Locate exact materialization proof and quantify historical-only files
+      - name: Verify every SSD4 home media item is present and has unchanged verified destination
         shell: bash
         run: |
           set -eu
+          test "$(hostname -s)" = Docker
           W="$HOME/.local/state/ssd4-recovery"
-          cat "$W/homes-media-priority-2164.sh"
+          for person in Preanka Bharat; do
+              grep -a "^HOME_MEDIA_CHECKSUM_VERIFIED $person " "$W/homes-media-restore.log" | tail -1
+              test ! -s "$W/homes-$person-verify.txt"
+          done
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
           set -eu
-          W=/var/lib/immich-recovery/ssd4-backup-index
-          grep -nE 'dest|manifest|jsonl|dst_|sha256|stage|nfs' "$W/materialize-matches.py"
-          cat "$W/shared-copy-guard.sh"
-          python3 - "$W" <<'PY'
-          import pathlib,sqlite3,sys,collections,json,base64
-          w=pathlib.Path(sys.argv[1])
-          d=sqlite3.connect((w/'backup-sha256.sqlite').as_uri()+'?mode=ro',uri=True)
-          matches={}
-          for l in (w/'nas-matches.jsonl').open():
+          D=/dev/disk/by-id/ata-P3-2TB_9P50427000681
+          N=/home/joshan/.local/state/ssd4-recovery/new-nfs
+          test "$(hostname -s)" = TowerPC
+          test "$(blockdev --getro "$D")" = 1
+          test "$(blockdev --getro "$D-part1")" = 1
+          test "$(findmnt -n -o SOURCE -M /mnt/ssd4-backup-ro)" = "$(readlink -f "$D-part1")"
+          test "$(findmnt -n -t nfs4 -o SOURCE -M "$N")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
+          python3 - "$N" <<'PY'
+          import os,sys,sqlite3,pathlib,json,base64,stat,collections
+          w=pathlib.Path('/var/lib/immich-recovery/ssd4-backup-index')
+          n=pathlib.Path(sys.argv[1])
+          db=sqlite3.connect((w/'backup-sha256.sqlite').as_uri()+'?mode=ro',uri=True)
+          stage=sqlite3.connect((w/'local-stage.sqlite').as_uri()+'?mode=ro',uri=True)
+          manifest={}
+          for l in (n/'.ssd4-content-stage-2164/materialized.jsonl').open():
               j=json.loads(l)
               if j['scope'] in ('Preanka','Bharat'):
-                  matches[j['scope'].encode()+b'/'+base64.b64decode(j['relative_b64'])]=(j['size'],bytes.fromhex(j['sha256']))
-          counts=collections.Counter();sizes=collections.Counter()
-          for p,n,h,s in d.execute("select path,size,sha256,status from files where status='OK'"):
-              prefix=b'Tailor_1/homes/'
-              if not p.startswith(prefix):continue
-              rel=p[len(prefix):]
-              person=rel.split(b'/')[0]
-              if person not in (b'Preanka',b'Bharat'):continue
-              k=(person,'exact same path and content' if matches.get(rel)==(n,h) else 'historical-only or different path/content')
-              counts[k]+=1;sizes[k]+=n
-          print([(str(k),v,sizes[k]) for k,v in counts.items()])
+                  rel=base64.b64decode(j['relative_b64'],validate=True)
+                  manifest[j['scope'].encode()+b'/'+rel]=j
+          counts=collections.Counter();sizes=collections.Counter();other=collections.Counter()
+          prefix=b'Tailor_1/homes/'
+          for p,nbytes,digest,status in db.execute('select path,size,sha256,status from files'):
+              parts=p.split(b'/')
+              if not p.startswith(prefix) or len(parts)<4 or parts[2] not in (b'Preanka',b'Bharat'):
+                  for person in (b'Preanka',b'Bharat'):
+                      if person in parts[:5]:other[(person.decode(),parts[1].decode())]+=1
+                  continue
+              person=parts[2].decode();rel=p[len(prefix):]
+              state='unverified'
+              j=manifest.get(rel)
+              if status=='OK' and j and j['size']==nbytes and bytes.fromhex(j['sha256'])==digest and stage.execute("select 1 from payloads where sha256=? and size=? and status='OK'",(digest,nbytes)).fetchone():
+                  assert all(c not in (b'',b'.',b'..') for c in rel.split(b'/'))
+                  dest=os.fsencode(n/'import-synology')+b'/'+rel
+                  try:
+                      s=os.stat(dest,follow_symlinks=False)
+                      if os.path.realpath(dest)==dest and stat.S_ISREG(s.st_mode) and (s.st_size,s.st_mtime_ns,s.st_ctime_ns,s.st_ino)==(nbytes,j['dst_mtime_ns'],j['dst_ctime_ns'],j['dst_ino']):state='verified SSD payload already copied'
+                  except OSError:pass
+              counts[person,state]+=1;sizes[person,state]+=nbytes
+          for (person,state),count in sorted(counts.items()):
+              print(person,state,count,sizes[person,state])
+          print('Other directory references (not account homes):',dict(other))
+          assert not any(state=='unverified' and count for (person,state),count in counts.items())
+          assert counts['Preanka','verified SSD payload already copied'] and counts['Bharat','verified SSD payload already copied']
           PY
           REMOTE
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          systemctl --user show immich-synology-homes-v4 -p SubState -p Result
+          grep -aE '^(HOME_MEDIA_COPY_STARTED|HOME_MEDIA_CHECKSUM_VERIFIED)' "$W/homes-media-restore.log" | tail -6
