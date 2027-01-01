@@ -1,4 +1,4 @@
-name: TrueNAS existing management access check (#2164)
+name: Immich restore source and TrueNAS SSH identity preparation (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -10,35 +10,37 @@ concurrency:
 jobs:
   inspect:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 2
+    timeout-minutes: 3
     steps:
-      - name: Confirm TrueNAS IPv4 and already trusted SSH route
+      - name: Inventory restore sources and record untrusted public host fingerprint for out-of-band confirmation
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
-          H=192.168.0.205
-          ping -c 1 -W 2 "$H" >/dev/null
-          ip neigh show "$H" | grep -iF 'bc:24:11:ef:3b:09'
-          echo TRUE_NAS_WEB
-          curl --noproxy '*' -sS --max-time 5 -o /dev/null -w 'HTTP=%{http_code}\n' "http://$H/" || true
-          curl --noproxy '*' -k -sS --max-time 5 -o /dev/null -w 'HTTPS=%{http_code}\n' "https://$H/" || true
-          echo PI_MANAGEMENT
-          if timeout 4 bash -c 'exec 3<>/dev/tcp/192.168.0.205/22'; then echo SSH_PORT_OPEN; else echo SSH_PORT_UNAVAILABLE; fi
-          for host in truenas truenas.lan "$H"; do
-            if ssh-keygen -F "$host" >/dev/null 2>&1; then
-              printf 'Existing trusted SSH host: %s\n' "$host"
-              ssh -G "$host" 2>/dev/null | grep -E '^(user|hostname|port) ' || true
-            fi
-          done
+          umask 077
+          W="$HOME/.local/state/ssd4-recovery"
+          mkdir -p "$W"
+          ping -c 1 -W 2 192.168.0.205 >/dev/null
+          ip neigh show 192.168.0.205 | grep -iF 'bc:24:11:ef:3b:09'
+          echo UNTRUSTED_PUBLIC_HOST_FINGERPRINT
+          ssh-keyscan -T 5 -t ed25519 192.168.0.205 > "$W/truenas-hostkey-unverified" 2>/dev/null
+          ssh-keygen -lf "$W/truenas-hostkey-unverified"
+          echo NAS_PHOTO_SOURCE
+          mountpoint -q /mnt/synology
+          df -h /mnt/synology
+          if sudo -n /usr/bin/wc -l /var/lib/immich-recovery/synology-sha1.txt; then :; else echo INVENTORY_NOT_READABLE; fi
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'REMOTE'
           set -Eeuo pipefail
           test "$(hostname -s)" = TowerPC
-          echo TOWER_MANAGEMENT
-          for host in truenas truenas.lan 192.168.0.205; do
-            if ssh-keygen -F "$host" >/dev/null 2>&1; then
-              printf 'Existing trusted SSH host: %s\n' "$host"
-              ssh -G "$host" 2>/dev/null | grep -E '^(user|hostname|port) ' || true
-            fi
-          done
+          test "$(sudo -n /usr/sbin/qm status 101)" = 'status: stopped'
+          B=/mnt/immich-backup
+          test "$(findmnt -n -o SOURCE -M "$B")" = "$(readlink -f /dev/disk/by-id/ata-WDC_WD1005FBYZ-01YCBB2_WD-WMC6M0H9UJ18-part1)"
+          df -h "$B"
+          R="$B/Immich-Media-Recovery"
+          echo RECOVERED_MEDIA_TOTAL
+          sudo -n /usr/bin/du -sh "$R"
+          echo RECOVERED_MEDIA_FILE_COUNT
+          sudo -n /usr/bin/find "$R" -xdev -type f -printf '.' | wc -c
+          echo RECOVERED_TOP_LEVEL_DIRECTORIES
+          sudo -n /usr/bin/find "$R" -mindepth 1 -maxdepth 2 -type d -printf '%P\n' | head -40
           REMOTE
