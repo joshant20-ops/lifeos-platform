@@ -12,24 +12,203 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Pause broad transfers for media-only scope and inspect state
+      - name: Apply media-only filters, remove verified redundant non-media staging copies, resume Synology
         shell: bash
         run: |
           set -Eeuo pipefail
+          umask 077
           test "$(hostname -s)" = Docker
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           W="$HOME/.local/state/ssd4-recovery"
-          systemctl --user show immich-synology-restore-v2 immich-ssd1-stage-v2 immich-maintenance-after-stage -p Id -p SubState -p Result -p MainPID
-          for unit in immich-maintenance-after-stage immich-synology-restore-v2 immich-ssd1-stage-v2; do
-            if test "$(systemctl --user show "$unit" -p SubState --value)" = running; then
-              systemctl --user stop --no-block "$unit"
-              echo "STOP_REQUESTED=$unit"
-            fi
-          done
+          M="$W/new-nfs"
+          S=192.168.0.205:/mnt/MediaPool4TB/Immich
+          test "$(findmnt -n -t nfs4 -o SOURCE -M "$M")" = "$S"
+          test "$(findmnt -n -t nfs4 -o SOURCE -M /mnt/synology)" = '192.168.0.202:/volume1/homes'
+          test "$(systemctl --user show immich-synology-restore-v2 -p MainPID --value)" = 0
+          test "$(systemctl --user show immich-ssd1-stage-v2 -p SubState --value)" = exited
+          grep -q '^CHECKSUM_VERIFIED ' "$W/ssd1-restore.log"
+          test "$(systemctl --user show immich-maintenance-after-stage -p SubState --value)" = exited
+          cat > "$W/media-only.filter" <<'FILTER'
+          - @eaDir/
+          - .immich-rsync-partial/
+          + */
+          + *.[aA][vV][iI][fF]
+          + *.[bB][mM][pP]
+          + *.[gG][iI][fF]
+          + *.[hH][eE][iI][cC]
+          + *.[hH][eE][iI][fF]
+          + *.[jJ][pP]2
+          + *.[jJ]2[kK]
+          + *.[jJ][fF][iI][fF]
+          + *.[jJ][pP][eE][gG]
+          + *.[jJ][pP][gG]
+          + *.[jJ][pP][eE]
+          + *.[iI][nN][sS][pP]
+          + *.[jJ][xX][lL]
+          + *.[mM][pP][oO]
+          + *.[pP][nN][gG]
+          + *.[pP][sS][dD]
+          + *.[rR][aA][wW]
+          + *.[rR][wW]2
+          + *.[sS][vV][gG]
+          + *.[tT][iI][fF]
+          + *.[tT][iI][fF][fF]
+          + *.[wW][eE][bB][pP]
+          + *.3[gG][pP]
+          + *.3[gG][pP][pP]
+          + *.[aA][vV][iI]
+          + *.[fF][lL][vV]
+          + *.[mM]4[vV]
+          + *.[mM][kK][vV]
+          + *.[mM][tT][sS]
+          + *.[mM]2[tT][sS]
+          + *.[mM]2[tT]
+          + *.[tT][sS]
+          + *.[mM][pP]4
+          + *.[iI][nN][sS][vV]
+          + *.[mM][pP][gG]
+          + *.[mM][pP][eE]
+          + *.[mM][pP][eE][gG]
+          + *.[mM][xX][fF]
+          + *.[mM][oO][vV]
+          + *.[wW][eE][bB][mM]
+          + *.[wW][mM][vV]
+          + *.[aA][rR][wW]
+          + *.[cC][rR]2
+          + *.[cC][rR]3
+          + *.[dD][nN][gG]
+          + *.[nN][eE][fF]
+          + *.[nN][rR][wW]
+          + *.[oO][rR][fF]
+          + *.[pP][eE][fF]
+          + *.[rR][aA][fF]
+          + *.[sS][rR]2
+          + *.[sS][rR][fF]
+          + *.[sS][rR][wW]
+          + *.[xX]3[fF]
+          + *.3[fF][rR]
+          + *.[eE][rR][fF]
+          + *.[kK][dD][cC]
+          + *.[dD][cC][rR]
+          + *.[mM][eE][fF]
+          + *.[mM][oO][sS]
+          + *.[mM][rR][wW]
+          + *.[rR][wW][lL]
+          + *.[iI][iI][qQ]
+          + *.[bB][aA][yY]
+          + *.[cC][iI][fF][fF]
+          + *.[cC][rR][wW]
+          - *
+          FILTER
+          cat > "$W/media-only-clean.py" <<'PY'
+          # Only remove destination copies if the original source is still verified identical.
+          # Never modify either original source; unmatched non-media is isolated, not deleted.
+          import collections, hashlib, os, pathlib, stat, sys, tempfile
+          src, dst, pool = map(pathlib.Path, sys.argv[1:4])
+          allowed=set("avif bmp gif heic heif jp2 j2k jfif jpeg jpg jpe insp jxl mpo png psd raw rw2 svg tif tiff webp 3gp 3gpp avi flv m4v mkv mts m2ts m2t ts mp4 insv mpg mpe mpeg mxf mov webm wmv arw cr2 cr3 dng nef nrw orf pef raf sr2 srf srw x3f 3fr erf kdc dcr mef mos mrw rwl iiq bay ciff crw".split())
+          assert src.is_dir() and dst.is_dir() and pool.is_dir()
+          assert src.resolve()==src and dst.resolve()==dst and dst.is_relative_to(pool)
+          def digest(p):
+              with p.open('rb') as f:
+                  a=os.fstat(f.fileno())
+                  if not stat.S_ISREG(a.st_mode): raise ValueError('nonregular')
+                  h=hashlib.sha256()
+                  while (b:=f.read(4*1024*1024)): h.update(b)
+                  z=os.fstat(f.fileno())
+                  if (a.st_size,a.st_mtime_ns,a.st_ctime_ns)!=(z.st_size,z.st_mtime_ns,z.st_ctime_ns): raise ValueError('changed')
+              return a.st_size,h.digest()
+          counts=collections.Counter()
+          quarantine=None
+          def isolate(p,rel):
+              global quarantine
+              if quarantine is None:
+                  base=pool/'.recovery-excluded-nonmedia'
+                  base.mkdir(mode=0o700,exist_ok=True)
+                  assert base.resolve()==base
+                  quarantine=pathlib.Path(tempfile.mkdtemp(prefix='excluded-',dir=base))
+              q=quarantine/rel
+              q.parent.mkdir(parents=True,exist_ok=True)
+              assert not q.exists() and not q.is_symlink()
+              p.rename(q)
+          for root, dirs, files in os.walk(dst,followlinks=False):
+              root=pathlib.Path(root)
+              for name in list(dirs):
+                  p=root/name
+                  if name=='@eaDir' or p.is_symlink():
+                      isolate(p,p.relative_to(dst)); dirs.remove(name); counts['isolated_directories']+=1
+                  elif name=='.immich-rsync-partial':
+                      # Resume media from its partial file; non-media partials are excluded below.
+                      pass
+              for name in files:
+                  p=root/name
+                  ext=p.suffix.lower().lstrip('.')
+                  if ext in allowed and not p.is_symlink():
+                      counts['media_retained']+=1; continue
+                  rel=p.relative_to(dst)
+                  original=src/rel
+                  size=p.lstat().st_size
+                  try:
+                      if p.is_symlink() or original.resolve()!=original or not original.is_file() or p.resolve()!=p: raise ValueError('unverified path')
+                      if digest(original)!=digest(p): raise ValueError('not identical')
+                  except (OSError, ValueError):
+                      isolate(p,rel); counts['isolated_unverified']+=1
+                  else:
+                      p.unlink(); counts['verified_staging_copies_removed']+=1
+                  counts['excluded_bytes']+=size
+          print(dict(counts))
+          PY
+          # Cleanup of stage is performed through Tower's verified source mount.
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          test "$(hostname -s)" = TowerPC
+          M=/home/joshan/.local/state/ssd4-recovery/new-nfs
+          test "$(findmnt -n -t nfs4 -o SOURCE -M "$M")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
+          test "$(findmnt -n -o SOURCE -M /mnt/immich-backup)" = "$(readlink -f /dev/disk/by-id/ata-WDC_WD1005FBYZ-01YCBB2_WD-WMC6M0H9UJ18-part1)"
+          test "$(qm status 101)" = 'status: running'
+          qm guest exec 101 -- /bin/bash -c 'test ! -e /etc/immich-recovery/allow-start && ! systemctl is-active --quiet docker.service && ! systemctl is-active --quiet docker.socket && ! systemctl is-active --quiet immich.service'
+          REMOTE
+          # Transfer the small audited cleanup program to Tower; no source files written.
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'umask 077; cat > "$HOME/.local/state/ssd4-recovery/media-only-clean.py"' < "$W/media-only-clean.py"
+          echo '=== SSD1 staged exclusions ==='
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          test "$(hostname -s)" = TowerPC
+          W=/home/joshan/.local/state/ssd4-recovery
+          M="$W/new-nfs"
+          test "$(findmnt -n -t nfs4 -o SOURCE -M "$M")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
+          test "$(findmnt -n -o SOURCE -M /mnt/immich-backup)" = "$(readlink -f /dev/disk/by-id/ata-WDC_WD1005FBYZ-01YCBB2_WD-WMC6M0H9UJ18-part1)"
+          sudo -n /usr/bin/python3 "$W/media-only-clean.py" /mnt/immich-backup/Immich-Media-Recovery/library "$M/recovery-ssd1/library" "$M"
+          REMOTE
+          echo '=== Synology staged exclusions ==='
+          sudo -n /usr/bin/python3 "$W/media-only-clean.py" /mnt/synology/Joshan/Photos "$M/import-synology/Joshan/Photos" "$M"
+          cat > "$W/nas-restore-media.sh" <<'SH'
+          #!/bin/bash
+          set -Eeuo pipefail
+          umask 077
+          W="$HOME/.local/state/ssd4-recovery"
+          M="$W/new-nfs"
+          src=/mnt/synology/Joshan/Photos/
+          dst="$M/import-synology/Joshan/Photos/"
+          guard() {
+            test "$(hostname -s)" = Docker
+            test "$(findmnt -n -t nfs4 -o SOURCE -M "$M")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
+            test "$(findmnt -n -t nfs4 -o SOURCE -M /mnt/synology)" = '192.168.0.202:/volume1/homes'
+            sudo -n /usr/bin/test -d "$src" && sudo -n /usr/bin/test -d "$dst"
+          }
+          exec >> "$W/nas-restore-media.log" 2>&1
+          trap 'echo "FAILED_LINE=$LINENO"' ERR
+          guard
+          echo "MEDIA_COPY_STARTED $(date -Is)"
+          sudo -n /usr/bin/rsync -rtm --no-links --no-devices --no-specials --ignore-existing --partial-dir=.immich-rsync-partial --filter="merge $W/media-only.filter" --no-inc-recursive --info=progress2,stats2 --human-readable --bwlimit=20000 "$src" "$dst"
+          guard
+          echo "MEDIA_COPY_FINISHED $(date -Is); VERIFYING CONTENT"
+          sudo -n /usr/bin/rsync -rcnm --no-links --no-devices --no-specials --filter="merge $W/media-only.filter" --out-format='%i' "$src" "$dst" > "$W/nas-restore-media-verify.txt"
+          test ! -s "$W/nas-restore-media-verify.txt"
+          echo "MEDIA_CHECKSUM_VERIFIED $(date -Is)"
+          SH
+          chmod 700 "$W/nas-restore-media.sh"
+          bash -n "$W/nas-restore-media.sh"
+          systemd-run --user --unit=immich-synology-media-v3 --setenv=HOME="$HOME" --property=Nice=19 --property=RemainAfterExit=yes /bin/bash "$W/nas-restore-media.sh"
           sleep 3
-          systemctl --user show immich-synology-restore-v2 immich-ssd1-stage-v2 immich-maintenance-after-stage -p Id -p SubState -p Result -p MainPID
-          for l in "$W/nas-restore.log" "$W/ssd1-restore.log"; do
-            echo "== $(basename "$l") =="
-            if test -f "$l"; then tr '\r' '\n' < "$l" | grep -E 'COPY_|CHECKSUM_VERIFIED|[0-9]+%|rsync error|FAILED_LINE' | tail -3 || true; fi
-          done
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n /usr/sbin/qm status 101; pgrep -x rsync | wc -l'
+          systemctl --user show immich-synology-media-v3 -p SubState -p Result -p MainPID
+          tail -c 400 "$W/nas-restore-media.log"
