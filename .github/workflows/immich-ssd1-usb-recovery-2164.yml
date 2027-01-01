@@ -1,4 +1,4 @@
-name: Immich backup configuration preflight (#2164)
+name: TrueNAS authorized guest inspection (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -12,69 +12,33 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Inspect only verified Immich boot-disk backup via isolated read-only NBD
+      - name: Check delegated SSH, existing privileges, pool, NFS, dataset ownership
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'REMOTE'
+          W="$HOME/.local/state/ssd4-recovery"
+          H=192.168.0.205
+          test "$(ssh-keygen -lf "$W/truenas-known-hosts" | awk '{print $2}')" = 'SHA256:DTPgZ6RMxRJg7KWwdM9iJXoIrjImjWJ9bpnFwkXreUw'
+          ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 "truenas_admin@$H" 'bash -s' <<'REMOTE'
           set -Eeuo pipefail
-          test "$(hostname -s)" = TowerPC
-          test "$(sudo -n /usr/sbin/qm status 101)" = 'status: stopped'
-          test "$(sudo -n /usr/sbin/qm status 100)" = 'status: running'
-          C="$HOME/.local/state/ssd4-recovery/pre-ssd3-truenas-20270101"
-          grep -Fx '101/vm-101-disk-1.qcow2: OK' "$C/backup-verification.log"
-          B=/mnt/immich-backup
-          test "$(findmnt -n -o SOURCE -M "$B")" = "$(readlink -f /dev/disk/by-id/ata-WDC_WD1005FBYZ-01YCBB2_WD-WMC6M0H9UJ18-part1)"
-          I="$B/Immich-VM-Recovery-20261229-053852/101/vm-101-disk-1.qcow2"
-          info=$(sudo -n /usr/bin/qemu-img info --output=json "$I")
-          python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["format"]=="qcow2" and d["virtual-size"]==32212254720 and not d.get("backing-filename")' <<< "$info"
-          if ! test -d /sys/module/nbd; then sudo -n /usr/sbin/modprobe nbd max_part=8; fi
-          N=/dev/nbd15
-          test -b "$N"
-          test "$(cat /sys/class/block/nbd15/size)" = 0
-          test ! -e /sys/class/block/nbd15/pid
-          M=$(mktemp -d "$HOME/.local/state/ssd4-recovery/immich-readonly.XXXXXX")
-          connected=0
-          cleanup() {
-            if mountpoint -q "$M"; then sudo -n /usr/bin/umount "$M" || return; fi
-            if test "$connected" = 1; then sudo -n /usr/bin/qemu-nbd --disconnect "$N" || return; fi
-            rmdir "$M"
-          }
-          trap cleanup EXIT
-          sudo -n /usr/bin/qemu-nbd --read-only --format=qcow2 --connect="$N" "$I"
-          connected=1
-          sleep 2
-          test "$(cat /sys/class/block/nbd15/ro)" = 1
-          echo BACKUP_PARTITIONS
-          lsblk -o NAME,RO,SIZE,TYPE,FSTYPE,MOUNTPOINTS "$N"
-          P=$(lsblk -nr -b -o NAME,TYPE,FSTYPE,SIZE "$N" | awk '$2=="part" && $3=="ext4" && $4>5368709120 {print "/dev/"$1}')
-          test -n "$P"
-          test "$(printf '%s\n' "$P" | wc -l)" = 1
-          echo "ROOT_CANDIDATE=$P"
-          test "$(lsblk -dn -o RO "$P" | xargs)" = 1
-          echo MOUNT_READ_ONLY
-          sudo -n /usr/bin/mount -t ext4 -o ro,noload "$P" "$M"
-          findmnt -n -o SOURCE,OPTIONS -M "$M" | grep -E '(^|,)ro(,|$)| ro,'
-          echo ORIGINAL_FSTAB_NFS_MOUNTS
-          sudo -n /usr/bin/cat "$M/etc/fstab" | awk '$0 !~ /^[[:space:]]*#/ && $3 ~ /^nfs/ {print $1, $2, $3}'
-          echo ORIGINAL_COMPOSE_FILE_LOCATIONS
-          for d in opt srv home; do
-            if test -d "$M/$d"; then
-              sudo -n /usr/bin/find "$M/$d" -xdev -maxdepth 4 -type f \( -name 'docker-compose.yml' -o -name 'compose.yml' -o -name 'docker-compose.yaml' -o -name 'compose.yaml' \) -printf '%P\n' | sed "s|^|/$d/|"
-            fi
-          done
-          echo SAFE_COMPOSE_ENV_FIELDS
-          if sudo -n /usr/bin/test -f "$M/opt/immich/.env"; then
-            sudo -n /usr/bin/cat "$M/opt/immich/.env" | python3 -c 'import sys,re; allowed={"UPLOAD_LOCATION","DB_DATA_LOCATION","IMMICH_VERSION"}; [print(k+"="+v) for line in sys.stdin for k,sep,v in [line.strip().partition("=")] if sep and k in allowed and re.fullmatch(r"[A-Za-z0-9_./:-]+",v)]'
-          else echo ENV_NOT_AVAILABLE; fi
-          echo STORAGE_VOLUME_REFERENCES
-          sudo -n /usr/bin/cat "$M/opt/immich/docker-compose.yml" | grep -E '^[[:space:]]*-[[:space:]]+.*(UPLOAD_LOCATION|DB_DATA_LOCATION|/mnt/immich)' || true
-          echo NETWORK_CONFIGURATION
-          if sudo -n /usr/bin/test -f "$M/etc/network/interfaces"; then
-            sudo -n /usr/bin/cat "$M/etc/network/interfaces" | grep -E '^[[:space:]]*(iface|address|netmask|gateway)[[:space:]]' || true
-          fi
-          echo MOUNT_OPTIONS
-          sudo -n /usr/bin/cat "$M/etc/fstab" | awk '$0 !~ /^[[:space:]]*#/ && $3 ~ /^nfs/ {print $1, $2, $3, ($4 ~ /(password|pass=|secret|credential)/ ? "REDACTED" : $4)}'
-          echo INSPECTION_COMPLETE
+          test "$(hostname -s)" = truenas
+          test "$(id -un)" = truenas_admin
+          echo AUTHENTICATED_SSH_OK
+          id
+          if sudo -n true 2>/dev/null; then echo ADMIN_SUDO_AVAILABLE; P=(sudo -n); else echo ADMIN_SUDO_NOT_AVAILABLE; P=(); fi
+          echo SYSTEM_VERSION
+          "${P[@]}" midclt call system.version || true
+          echo POOLS
+          "${P[@]}" midclt call pool.query '[]' '{"select":["id","name","status","path","guid"]}' || true
+          echo NFS_SHARES
+          "${P[@]}" midclt call sharing.nfs.query '[]' '{"select":["id","path","enabled","hosts","networks","ro","maproot_user","maproot_group","mapall_user","mapall_group","security"]}' || true
+          echo NFS_SERVICE
+          "${P[@]}" midclt call service.query '[["service","=","nfs"]]' '{"select":["service","state","enable"]}' || true
+          echo DATASET_PERMISSIONS
+          stat -c '%U %G %a %n' /mnt/MediaPool4TB /mnt/MediaPool4TB/Immich || true
+          "${P[@]}" zpool status MediaPool4TB || true
+          "${P[@]}" zfs list -r MediaPool4TB || true
+          echo ADDRESS_MODE
+          "${P[@]}" midclt call interface.query '[]' '{"select":["name","ipv4_dhcp","aliases"]}' || true
           REMOTE
