@@ -12,7 +12,7 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 6
     steps:
-      - name: Inspect registry and cached image availability without credentials or more pulls
+      - name: Restore existing service temporarily while external registry is throttled
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -20,27 +20,30 @@ jobs:
           W="$HOME/.local/state/ssd4-recovery"
           ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'bash -s' <<'NAS'
           set -Eeuo pipefail
-          python3 - <<'PY'
-          import subprocess,json,yaml
-          def mid(*a):return json.loads(subprocess.check_output(['midclt','call',*a]))
-          m=mid('core.get_methods')
-          print('REGISTRY_AND_IMAGE_METHODS',[k for k in m if k.startswith(('app.registry.','app.image.'))])
-          if 'app.registry.query' in m:
-              print('CONFIGURED_REGISTRIES',[(x.get('name'),x.get('uri') or x.get('registry')) for x in mid('app.registry.query')])
-          if 'app.image.query' in m:
-              print('CACHED_IMAGES',[{'repo_tags':x.get('repo_tags'),'repo_digests':x.get('repo_digests'),'size':x.get('size')} for x in mid('app.image.query')][:30])
-          v=yaml.safe_load(open('/var/run/middleware/ix-apps/catalogs/trains/community/immich/1.16.0/ix_values.yaml'))
-          print('CATALOG_IMAGES',{k:(x.get('repository'),x.get('tag')) for k,x in v.get('images',{}).items() if isinstance(x,dict)})
-          print('APP_STATE',[(x.get('name'),x.get('state')) for x in mid('app.query')])
-          PY
+          midclt call app.query | python3 -c 'import json,sys; j=json.load(sys.stdin); assert not j; print("NO_NATIVE_APP_RUNNING")'
+          midclt call core.get_methods | python3 -c 'import json,sys; j=json.load(sys.stdin); print("PULL_SCHEMA",j["app.image.pull"]["accepts"])'
           NAS
-          echo ==== OLD VM AND BACKUP STATE ====
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
-          set -eu
+          set -Eeuo pipefail
           test "$(hostname -s)" = TowerPC
-          qm status 101
-          qm status 100
+          test "$(qm status 101)" = 'status: stopped'
+          test "$(qm status 100)" = 'status: running'
+          test "$(qm config 100 | awk '/^balloon:/{print $2}')" = 10240
           P=$(findmnt -rn -t nfs,nfs4 -o SOURCE,TARGET | awk '$1=="192.168.0.205:/mnt/MediaPool4TB/Immich" || $1=="truenas.lan:/mnt/MediaPool4TB/Immich" {print $2; exit}')
-          test -n "$P"; mountpoint -q "$P"
+          test -n "$P"
           printf '%s  %s\n' 82f9756c9c82a35903a48820ef21612270d9332060c9f5700dc7674a27bf6008 "$P/.native-migration-2164/20270101T215635Z/immich-v2.3.1.dump" | sha256sum -c -
+          qm set 100 --balloon 4096
+          for i in $(seq 1 30); do
+              if test "$(awk '/MemAvailable:/{print $2}' /proc/meminfo)" -gt 8388608; then break; fi
+              sleep 3
+          done
+          test "$(awk '/MemAvailable:/{print $2}' /proc/meminfo)" -gt 8388608
+          qm start 101
+          test "$(qm status 101)" = 'status: running'
+          echo ROLLBACK_VM101_STARTED
           REMOTE
+          for i in $(seq 1 36); do
+              if curl -fsS --max-time 3 http://192.168.0.81:2283/api/server/ping; then echo; echo ROLLBACK_API_HEALTHY; exit 0; fi
+              sleep 5
+          done
+          echo ROLLBACK_API_NOT_READY; exit 1
