@@ -12,49 +12,35 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Identify historical account files and reusable verified copies
+      - name: Locate exact materialization proof and quantify historical-only files
         shell: bash
         run: |
           set -eu
           W="$HOME/.local/state/ssd4-recovery"
-          test "$(hostname -s)" = Docker
+          cat "$W/homes-media-priority-2164.sh"
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
           set -eu
           W=/var/lib/immich-recovery/ssd4-backup-index
-          ls -l "$W" | awk '{print $5,$9}'
+          grep -nE 'dest|manifest|jsonl|dst_|sha256|stage|nfs' "$W/materialize-matches.py"
+          cat "$W/shared-copy-guard.sh"
           python3 - "$W" <<'PY'
-          import sqlite3,pathlib,sys,collections
+          import pathlib,sqlite3,sys,collections,json,base64
           w=pathlib.Path(sys.argv[1])
-          for name in ['backup-sha256.sqlite','local-stage.sqlite']:
-              p=w/name; assert p.is_file()
-              d=sqlite3.connect(p.as_uri()+'?mode=ro',uri=True)
-              print(name)
-              for n,s in d.execute("select name,sql from sqlite_master where type='table'"):print(n,s)
-              if name=='backup-sha256.sqlite':
-                  c=collections.Counter()
-                  sizes=collections.Counter()
-                  for p,n,h,s in d.execute('select path,size,sha256,status from files'):
-                      parts=p.split(b'/') if isinstance(p,bytes) else p.encode().split(b'/')
-                      for person in (b'Preanka',b'Bharat'):
-                          if person in parts[:5]:
-                              c[(person,s)]+=1;sizes[(person,s)]+=n
-                  print('Account counts:',[(str(k),v,sizes[k]) for k,v in c.items()])
-                  x=d.execute('select path,length(sha256),typeof(sha256) from files limit 1').fetchone()
-                  print('Path structure (first components only)',x[0].split(b'/')[:2], 'hash shape',x[1:])
+          d=sqlite3.connect((w/'backup-sha256.sqlite').as_uri()+'?mode=ro',uri=True)
+          matches={}
+          for l in (w/'nas-matches.jsonl').open():
+              j=json.loads(l)
+              if j['scope'] in ('Preanka','Bharat'):
+                  matches[j['scope'].encode()+b'/'+base64.b64decode(j['relative_b64'])]=(j['size'],bytes.fromhex(j['sha256']))
+          counts=collections.Counter();sizes=collections.Counter()
+          for p,n,h,s in d.execute("select path,size,sha256,status from files where status='OK'"):
+              prefix=b'Tailor_1/homes/'
+              if not p.startswith(prefix):continue
+              rel=p[len(prefix):]
+              person=rel.split(b'/')[0]
+              if person not in (b'Preanka',b'Bharat'):continue
+              k=(person,'exact same path and content' if matches.get(rel)==(n,h) else 'historical-only or different path/content')
+              counts[k]+=1;sizes[k]+=n
+          print([(str(k),v,sizes[k]) for k,v in counts.items()])
           PY
-          echo "=== Shared copy script identity ==="
-          systemctl show immich-ssd4-shared-copy -p ExecStart -p Result -p SubState
-          echo "=== Mounts ==="
-          findmnt -rn -t nfs4 -o SOURCE,TARGET
           REMOTE
-          echo "=== Verified NAS match metadata ==="
-          python3 - "$W" <<'PY'
-          import pathlib,sys,json,collections
-          w=pathlib.Path(sys.argv[1])
-          p=w/'nas-matches.jsonl'; counts=collections.Counter()
-          with p.open() as f:
-              for l in f:
-                  j=json.loads(l); counts[j.get('scope')]+=1
-          print('Fields',list(j));print('Scopes',counts)
-          PY
-          cat "$W/filter-network-list.py"
