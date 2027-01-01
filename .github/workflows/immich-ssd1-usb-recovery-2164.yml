@@ -1,4 +1,4 @@
-name: SSD3 TrueNAS attach and backup verification (#2164)
+name: SSD3 rollback verification and TrueNAS boot (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,81 +8,52 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  status:
+  verify-and-boot:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 2
+    timeout-minutes: 40
     steps:
-      - name: Attach only qualified HDD to stopped TrueNAS; initiate rollback verification
+      - name: Verify all six backup images then boot only TrueNAS
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
-          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          systemctl --user show ssd3-qualification -p ActiveState -p SubState -p Result -p MainPID
-          tail -n 8 "$HOME/.local/state/ssd4-recovery/ssd3-qualification-ssh.log" || true
-          systemctl show immich-recovery-lease.timer -p ActiveState
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'REMOTE'
           set -Eeuo pipefail
           test "$(hostname -s)" = TowerPC
-          D=/dev/disk/by-id/ata-WDC_WD40EFZZ-68CPAN0_WD-WX12DA6KKD29
-          test "$(lsblk -dn -o SERIAL "$D" | xargs)" = WD-WX12DA6KKD29
-          test "$(lsblk -dn -b -o SIZE "$D")" = 4000787030016
-          test "$(lsblk -nr -o NAME "$D" | wc -l)" = 1
-          test -z "$(lsblk -nr -o MOUNTPOINTS "$D" | tr -d '[:space:]')"
-          test ! -b /dev/disk/by-id/ata-SSD_4TB_001564
-          test ! -b /dev/disk/by-id/ata-SSD_4TB_001075
-          test ! -b /dev/disk/by-id/ata-P3-2TB_9P50427000681
-          test "$(sudo -n /usr/sbin/qm status 100)" = "status: stopped"
-          test "$(sudo -n /usr/sbin/qm status 101)" = "status: stopped"
-          test -z "$(sudo -n /usr/sbin/zpool list -H -o name)"
-          test "$(systemctl show immich-media-recovery.service -p MainPID --value)" = 0
-          if pgrep -x badblocks || pgrep -x rsync; then exit 1; fi
-          W="$HOME/.local/state/ssd4-recovery"
-          test -f "$W/ssd3-qualification/progress.txt"
-          grep -Fx 'State: QUALIFICATION PASSED' "$W/ssd3-qualification/progress.txt"
-          echo BACKUP_FILES
-          B=/mnt/immich-backup/Immich-VM-Recovery-20261229-053852
-          test "$(findmnt -n -o SOURCE -M /mnt/immich-backup)" = "$(readlink -f /dev/disk/by-id/ata-WDC_WD1005FBYZ-01YCBB2_WD-WMC6M0H9UJ18-part1)"
-          if test -d "$B"; then
-            sudo -n /usr/bin/find "$B" -maxdepth 3 -type f -printf '%P %s bytes\n' | head -30
-          else
-            echo BACKUP_DIRECTORY_MISSING
-          fi
-          echo VM_BACKUP_AND_CURRENT_MAPPING
           umask 077
+          W="$HOME/.local/state/ssd4-recovery"
           C="$W/pre-ssd3-truenas-20270101"
-          mkdir -p "$C"
-          for id in 100 101; do
-            if ! test -s "$C/vm-$id.conf"; then sudo -n /usr/sbin/qm config "$id" > "$C/vm-$id.conf"; fi
-            test -s "$C/vm-$id.conf"
-            sha256sum "$C/vm-$id.conf"
-          done
-          grep -E '^(name|scsi[01]|virtio0):' "$C/vm-100.conf" "$C/vm-101.conf"
-          echo NEW_DISK_SIGNATURES
-          sudo -n /usr/sbin/wipefs -n "$D"
-          echo DEPLOYMENT_COMMAND_PERMISSION
-          if sudo -n -l /usr/sbin/qm set 100 --scsi1 "$D,backup=0" >/dev/null 2>&1; then echo ATTACH_PERMISSION_AVAILABLE; else echo ATTACH_PERMISSION_NOT_AVAILABLE; fi
-          if sudo -n -l /usr/sbin/qm start 100 >/dev/null 2>&1; then echo VM_START_PERMISSION_AVAILABLE; else echo VM_START_PERMISSION_NOT_AVAILABLE; fi
-          echo CHECK_OLD_MAPPING
-          test "$(sudo -n /usr/sbin/qm config 100 | grep '^scsi1:')" = 'scsi1: /dev/disk/by-id/ata-SSD_4TB_001075,backup=0,size=3907018584K'
-          echo CHECK_SAVED_CONFIGS
-          for id in 100 101; do
-            sudo -n /usr/sbin/qm config "$id" | cmp - "$C/vm-$id.conf"
-          done
-          echo CHECK_VM102
-          config102=$(sudo -n /usr/sbin/qm config 102)
-          if grep -F "$D" <<< "$config102"; then exit 1; fi
-          test -z "$(sudo -n /usr/sbin/wipefs -n "$D")"
-          echo DISK_READ_ONLY_STATE
-          lsblk -dn -o NAME,RO,SERIAL "$D"
-          echo CHECKSUM_MANIFEST_ACCESS
-          if sudo -n /usr/bin/cat "$B/SHA256SUMS"; then echo MANIFEST_READ_OK; else echo MANIFEST_READ_DENIED; fi
-          echo ATTACH_QUALIFIED_DISK
-          sudo -n /usr/sbin/qm set 100 --scsi1 "$D,backup=0"
-          sudo -n /usr/sbin/qm config 100 > "$C/vm-100-after.conf"
-          grep -F "scsi1: $D,backup=0" "$C/vm-100-after.conf"
-          diff -u "$C/vm-100.conf" "$C/vm-100-after.conf" || true
-          test "$(sudo -n /usr/sbin/qm status 100)" = 'status: stopped'
+          D=/dev/disk/by-id/ata-WDC_WD40EFZZ-68CPAN0_WD-WX12DA6KKD29
+          B=/mnt/immich-backup/Immich-VM-Recovery-20261229-053852
+          guard() {
+            test "$(lsblk -dn -o SERIAL "$D" | xargs)" = WD-WX12DA6KKD29
+            test "$(lsblk -dn -b -o SIZE "$D")" = 4000787030016
+            test "$(lsblk -nr -o NAME "$D" | wc -l)" = 1
+            test -z "$(lsblk -nr -o MOUNTPOINTS "$D" | tr -d '[:space:]')"
+            test ! -b /dev/disk/by-id/ata-SSD_4TB_001564
+            test ! -b /dev/disk/by-id/ata-SSD_4TB_001075
+            test ! -b /dev/disk/by-id/ata-P3-2TB_9P50427000681
+            test "$(sudo -n /usr/sbin/qm status 100)" = 'status: stopped'
+            test "$(sudo -n /usr/sbin/qm status 101)" = 'status: stopped'
+            sudo -n /usr/sbin/qm config 100 | cmp - "$C/vm-100-after.conf"
+            sudo -n /usr/sbin/qm config 101 | cmp - "$C/vm-101.conf"
+            test "$(findmnt -n -o SOURCE -M /mnt/immich-backup)" = "$(readlink -f /dev/disk/by-id/ata-WDC_WD1005FBYZ-01YCBB2_WD-WMC6M0H9UJ18-part1)"
+            test -z "$(sudo -n /usr/sbin/zpool list -H -o name)"
+            test "$(systemctl show immich-media-recovery.service -p MainPID --value)" = 0
+            if pgrep -x badblocks || pgrep -x rsync; then exit 1; fi
+            grep -Fx 'State: QUALIFICATION PASSED' "$W/ssd3-qualification/progress.txt"
+          }
+          guard
+          cd "$B"
+          echo VERIFYING_VM_BACKUPS
+          sudo -n /usr/bin/sha256sum -c SHA256SUMS | tee "$C/backup-verification.log"
+          test "$(grep -c ': OK$' "$C/backup-verification.log")" = 6
+          echo ROLLBACK_IMAGES_VERIFIED
+          guard
+          echo START_TRUE_NAS_ONLY
+          sudo -n /usr/sbin/qm start 100
+          sleep 15
+          test "$(sudo -n /usr/sbin/qm status 100)" = 'status: running'
           test "$(sudo -n /usr/sbin/qm status 101)" = 'status: stopped'
-          echo ATTACH_VERIFIED
+          echo TRUENAS_RUNNING_IMMICH_STOPPED
           REMOTE
