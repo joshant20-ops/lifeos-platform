@@ -12,16 +12,28 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Verify every SSD4 home media item is present and has unchanged verified destination
+      - name: Safely pause Arpana NAS queue and inspect SSD4 coverage
         shell: bash
         run: |
-          set -eu
+          set -Eeuo pipefail
           test "$(hostname -s)" = Docker
           W="$HOME/.local/state/ssd4-recovery"
-          for person in Preanka Bharat; do
-              grep -a "^HOME_MEDIA_CHECKSUM_VERIFIED $person " "$W/homes-media-restore.log" | tail -1
-              test ! -s "$W/homes-$person-verify.txt"
-          done
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          test "$(findmnt -n -t nfs4 -o SOURCE -M "$W/new-nfs")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
+          grep -aE '^(HOME_MEDIA_|LOCAL_REUSED_|WAITING_)' "$W/homes-media-restore.log" | tail -18
+          systemctl --user show immich-synology-homes-v4 immich-synology-shared-queue -p Id -p SubState -p Result
+          if test "$(systemctl --user show immich-synology-homes-v4 -p SubState --value)" = running; then
+              # Only pause the established home queue during Arpana's turn; stop its dependent waiter first.
+              grep -a '^HOME_MEDIA_COPY_STARTED ' "$W/homes-media-restore.log" | tail -1 | grep -q '^HOME_MEDIA_COPY_STARTED Arpana '
+              ! grep -a -q '^HOME_JOBS_STOPPED ' "$W/shared-photo-queue.log"
+              systemctl --user stop immich-synology-shared-queue
+              systemctl --user stop immich-synology-homes-v4
+              test "$(systemctl --user show immich-synology-homes-v4 -p MainPID --value)" = 0
+              test "$(systemctl --user show immich-synology-shared-queue -p MainPID --value)" = 0
+              echo ARPANA_NAS_PAUSED
+          else
+              echo HOME_QUEUE_NOT_RUNNING
+          fi
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
           set -eu
           D=/dev/disk/by-id/ata-P3-2TB_9P50427000681
@@ -32,7 +44,7 @@ jobs:
           test "$(findmnt -n -o SOURCE -M /mnt/ssd4-backup-ro)" = "$(readlink -f "$D-part1")"
           test "$(findmnt -n -t nfs4 -o SOURCE -M "$N")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
           python3 - "$N" <<'PY'
-          import os,sys,sqlite3,pathlib,json,base64,stat,collections
+          import sqlite3,pathlib,sys,collections,json,base64,os,stat
           w=pathlib.Path('/var/lib/immich-recovery/ssd4-backup-index')
           n=pathlib.Path(sys.argv[1])
           db=sqlite3.connect((w/'backup-sha256.sqlite').as_uri()+'?mode=ro',uri=True)
@@ -40,35 +52,25 @@ jobs:
           manifest={}
           for l in (n/'.ssd4-content-stage-2164/materialized.jsonl').open():
               j=json.loads(l)
-              if j['scope'] in ('Preanka','Bharat'):
-                  rel=base64.b64decode(j['relative_b64'],validate=True)
-                  manifest[j['scope'].encode()+b'/'+rel]=j
-          counts=collections.Counter();sizes=collections.Counter();other=collections.Counter()
-          prefix=b'Tailor_1/homes/'
-          for p,nbytes,digest,status in db.execute('select path,size,sha256,status from files'):
-              parts=p.split(b'/')
-              if not p.startswith(prefix) or len(parts)<4 or parts[2] not in (b'Preanka',b'Bharat'):
-                  for person in (b'Preanka',b'Bharat'):
-                      if person in parts[:5]:other[(person.decode(),parts[1].decode())]+=1
-                  continue
-              person=parts[2].decode();rel=p[len(prefix):]
-              state='unverified'
-              j=manifest.get(rel)
-              if status=='OK' and j and j['size']==nbytes and bytes.fromhex(j['sha256'])==digest and stage.execute("select 1 from payloads where sha256=? and size=? and status='OK'",(digest,nbytes)).fetchone():
-                  assert all(c not in (b'',b'.',b'..') for c in rel.split(b'/'))
-                  dest=os.fsencode(n/'import-synology')+b'/'+rel
-                  try:
-                      s=os.stat(dest,follow_symlinks=False)
-                      if os.path.realpath(dest)==dest and stat.S_ISREG(s.st_mode) and (s.st_size,s.st_mtime_ns,s.st_ctime_ns,s.st_ino)==(nbytes,j['dst_mtime_ns'],j['dst_ctime_ns'],j['dst_ino']):state='verified SSD payload already copied'
-                  except OSError:pass
-              counts[person,state]+=1;sizes[person,state]+=nbytes
-          for (person,state),count in sorted(counts.items()):
-              print(person,state,count,sizes[person,state])
-          print('Other directory references (not account homes):',dict(other))
-          assert not any(state=='unverified' and count for (person,state),count in counts.items())
-          assert counts['Preanka','verified SSD payload already copied'] and counts['Bharat','verified SSD payload already copied']
+              if j['scope']=='Arpana':manifest[base64.b64decode(j['relative_b64'],validate=True)]=j
+          counts=collections.Counter();sizes=collections.Counter()
+          prefix=b'Tailor_1/homes/Arpana/'
+          for p,s,h,status in db.execute('select path,size,sha256,status from files'):
+              if not p.startswith(prefix):continue
+              rel=p[len(prefix):]
+              state='index_error'
+              if status=='OK':
+                  state='needs historical copy'
+                  j=manifest.get(rel)
+                  if j and j['size']==s and bytes.fromhex(j['sha256'])==h:
+                      dest=os.fsencode(n/'import-synology/Arpana')+b'/'+rel
+                      try:
+                          a=os.stat(dest,follow_symlinks=False)
+                          if stat.S_ISREG(a.st_mode) and (a.st_size,a.st_mtime_ns,a.st_ctime_ns,a.st_ino)==(s,j['dst_mtime_ns'],j['dst_ctime_ns'],j['dst_ino']):state='already verified'
+                      except OSError:pass
+              counts[state]+=1;sizes[state]+=s
+          print([(k,v,sizes[k]) for k,v in counts.items()])
           PY
+          echo "=== Existing shared copy implementation ==="
+          cat /var/lib/immich-recovery/ssd4-backup-index/shared-copy.py
           REMOTE
-          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          systemctl --user show immich-synology-homes-v4 -p SubState -p Result
-          grep -aE '^(HOME_MEDIA_COPY_STARTED|HOME_MEDIA_CHECKSUM_VERIFIED)' "$W/homes-media-restore.log" | tail -6
