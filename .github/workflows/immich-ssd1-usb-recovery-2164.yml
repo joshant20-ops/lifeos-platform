@@ -12,7 +12,7 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Test and install live mixed-folder exclusion and resume waiting jobs
+      - name: Verify actual rsync exclusion and live personal-folder audit
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -20,109 +20,20 @@ jobs:
           test "$(hostname -s)" = Docker
           W="$HOME/.local/state/ssd4-recovery"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          for u in immich-synology-homes-v4 immich-synology-shared-queue; do
-            test "$(systemctl --user show "$u" -p MainPID --value)" = 0
-          done
-          cat > "$W/media-clean-list.py" <<'PY'
-          import os, stat, sys
-          media=set(b'avif bmp gif heic heif jp2 j2k jfif jpeg jpg jpe insp jxl mpo png psd raw rw2 svg tif tiff webp 3gp 3gpp avi flv m4v mkv mts m2ts m2t ts mp4 insv mpg mpe mpeg mxf mov webm wmv arw cr2 cr3 dng nef nrw orf pef raf sr2 srf srw x3f 3fr erf kdc dcr mef mos mrw rwl iiq bay ciff crw'.split())
-          docs=set(b'pdf doc docx docm dot dotx dotm odt rtf txt xls xlsx xlsm xlsb ods csv tsv ppt pptx pptm odp pages numbers key epub djvu xps one msg eml html htm md tex wps wpd wpd pub vsd vsdx mpp oxps ps eps ai dwg dxf json xml'.split())
-          document_dirs={b'documents',b'document',b'paperwork',b'passports',b'land registry',b'houses',b'system reports'}
-          root=os.fsencode(os.path.abspath(sys.argv[1]))
-          skip_photos="--skip-top-photos" in sys.argv[2:]
-          assert os.path.isdir(root) and not os.path.islink(root)
-          clean=mixed=total=skipped=0
-          errors=[]
-          def err(e):errors.append(e.errno)
-          for d,dirs,files in os.walk(root,followlinks=False,onerror=err):
-              dirs.sort(); files.sort()
-              kept=[]
-              for x in dirs:
-                  if x.startswith(b'.') or x in (b'@eaDir',b'@tmp',b'#recycle') or os.path.islink(os.path.join(d,x)):continue
-                  if x.lower() in document_dirs:skipped+=1;continue
-                  if skip_photos and d==root and x==b'Photos':continue
-                  kept.append(x)
-              dirs[:]=kept
-              is_mixed=any(os.path.splitext(x)[1][1:].lower() in docs for x in files if not x.startswith(b'.'))
-              for x in files:
-                  if x.startswith(b'.') or os.path.splitext(x)[1][1:].lower() not in media:continue
-                  p=os.path.join(d,x)
-                  try:
-                      s=os.stat(p,follow_symlinks=False)
-                      if not stat.S_ISREG(s.st_mode):continue
-                      if is_mixed:mixed+=1;continue
-                      rel=os.path.relpath(p,root)
-                      assert not rel.startswith(b'../') and not rel.startswith(b'/')
-                      sys.stdout.buffer.write(rel+b'\0')
-                      clean+=1;total+=s.st_size
-                  except OSError as e:errors.append(e.errno)
-          sys.stderr.write(f'CLEAN_MEDIA={clean} CLEAN_GIB={total/2**30:.3f} MIXED_MEDIA_EXCLUDED={mixed} DOCUMENT_SUBTREES_SKIPPED={skipped} SCAN_ERRORS={len(errors)}\n')
-          if errors:raise SystemExit(1)
-          PY
-          chmod 700 "$W/media-clean-list.py"
-          # Test selection on a disposable local fixture, including case, spaces, NUL list and document subtree.
           T=$(mktemp -d)
           trap 'rm -rf -- "$T"' EXIT
-          mkdir -p "$T/clean" "$T/mixed" "$T/Documents/folder" "$T/clean/@eaDir" "$T/clean/sub"
-          touch "$T/clean/My photo.JPG" "$T/clean/sub/video.MOV" "$T/mixed/photo.jpg" "$T/mixed/report.PDF" "$T/Documents/folder/scan.png" "$T/clean/@eaDir/thumb.jpg"
-          python3 "$W/media-clean-list.py" "$T" > "$T/list"
-          python3 - "$T/list" <<'PY'
-          import sys
-          assert set(open(sys.argv[1],'rb').read().split(b'\0'))=={b'clean/My photo.JPG',b'clean/sub/video.MOV',b''}
-          print("MIXED_FOLDER_SELECTION_FIXTURE_PASSED")
-          PY
-          # Update the queued scripts while their units are stopped. Exact replacements fail closed.
-          python3 - "$W" <<'PY'
-          import pathlib,sys
-          w=pathlib.Path(sys.argv[1])
-          def replace(s,a,b):
-              assert s.count(a)==1, a
-              return s.replace(a,b)
-          p=w/"homes-media-restore.sh";s=p.read_text()
-          old="""    opts=(--no-links --no-devices --no-specials --exclude='.*' --exclude='#recycle/' --exclude='@tmp/' --exclude='@eaDir/' --exclude='.immich-rsync-partial/')
-              if test "$person" = Joshan; then opts+=(--exclude='/Photos/'); fi"""
-          # Account for original indentation, which is two spaces in the running script.
-          old=old.replace("    opts=","  opts=").replace("    if test","  if test")
-          new="""  list="$W/homes-$person-clean-files.dat"
-            args=()
-            if test "$person" = Joshan; then args+=(--skip-top-photos); fi
-            if ! sudo -n /usr/bin/python3 "$W/media-clean-list.py" "$src" "${args[@]}" > "$list.tmp"; then
-              echo "HOME_MEDIA_SCAN_FAILED $person"; failures=$((failures+1)); continue
-            fi
-            mv "$list.tmp" "$list"
-            opts=(--no-links --no-devices --no-specials --from0 --files-from="$list")"""
-          s=replace(s,old,new)
-          s=replace(s,'"${opts[@]}" --filter="merge $W/media-only.filter" --no-inc-recursive','"${opts[@]}" --no-inc-recursive')
-          s=replace(s,'"${opts[@]}" --filter="merge $W/media-only.filter" --out-format','"${opts[@]}" --out-format')
-          p.with_suffix(".pre-mixed.sh").write_text(p.read_text());p.write_text(s)
-          p=w/"shared-photo-queue.sh";s=p.read_text()
-          old='opts=(--no-links --no-devices --no-specials --filter="merge $W/shared-photo.filter")'
-          new="""list="$W/shared-photo-clean-files.dat"
-          python3 "$W/media-clean-list.py" "$src" > "$list.tmp"
-          mv "$list.tmp" "$list"
-          opts=(--no-links --no-devices --no-specials --from0 --files-from="$list")"""
-          s=replace(s,old,new)
-          p.with_suffix(".pre-mixed.sh").write_text(p.read_text());p.write_text(s)
-          PY
-          bash -n "$W/homes-media-restore.sh"
-          bash -n "$W/shared-photo-queue.sh"
-          # Install the identical tested selection script in the held guest without opening access to other hosts.
-          # Pass through authenticated Tower SSH as base64 data, not a credential.
-          ENC=$(base64 -w0 "$W/media-clean-list.py")
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<REMOTE
-          set -Eeuo pipefail
-          test "\$(hostname -s)" = TowerPC
-          r=\$(qm guest exec 101 --timeout 25 -- /bin/bash -c 'set -Eeuo pipefail; umask 077; test ! -e /etc/immich-recovery/allow-start; ! systemctl is-active --quiet docker.service; mkdir -p /var/lib/immich-recovery; printf %s "$ENC" | base64 -d > /var/lib/immich-recovery/media-clean-list.py; chmod 700 /var/lib/immich-recovery/media-clean-list.py; python3 -m py_compile /var/lib/immich-recovery/media-clean-list.py; sha256sum /var/lib/immich-recovery/media-clean-list.py')
-          printf '%s\n' "\$r"
-          python3 -c 'import json,sys; assert json.load(sys.stdin).get("exitcode")==0' <<< "\$r"
-          REMOTE
-          sha256sum "$W/media-clean-list.py"
-          # Confirm the active photo folder still has no directly mixed media, in a separate read-only scan.
-          systemd-run --user --unit=immich-personal-mixed-audit --property=Nice=19 --property=RemainAfterExit=yes /bin/bash -c 'W="$HOME/.local/state/ssd4-recovery"; sudo -n /usr/bin/python3 "$W/media-clean-list.py" /mnt/synology/Joshan/Photos > "$W/personal-clean-files.dat.tmp" 2> "$W/personal-mixed-audit.log" && mv "$W/personal-clean-files.dat.tmp" "$W/personal-clean-files.dat"'
-          # Start the updated queues again (no concurrent bulk transfer).
-          systemctl --user reset-failed immich-synology-homes-v4 immich-synology-shared-queue 2>/dev/null || true
-          systemd-run --user --unit=immich-synology-homes-v4 --setenv=HOME="$HOME" --property=Nice=19 --property=RemainAfterExit=yes /bin/bash "$W/homes-media-restore.sh"
-          systemd-run --user --unit=immich-synology-shared-queue --setenv=HOME="$HOME" --property=Nice=19 --property=RemainAfterExit=yes /bin/bash "$W/shared-photo-queue.sh"
-          sleep 2
-          systemctl --user show immich-synology-media-v3 immich-synology-homes-v4 immich-synology-shared-queue immich-personal-mixed-audit -p Id -p SubState -p Result
+          mkdir -p "$T/src/clean" "$T/src/mixed" "$T/src/Documents" "$T/dst"
+          printf a > "$T/src/clean/Photo.JPG"
+          printf b > "$T/src/mixed/scan.JPG"
+          printf c > "$T/src/mixed/report.PDF"
+          printf d > "$T/src/Documents/another.jpg"
+          python3 "$W/media-clean-list.py" "$T/src" > "$T/list"
+          rsync -rtm --ignore-existing --no-links --no-devices --no-specials --from0 --files-from="$T/list" "$T/src/" "$T/dst/"
+          test -f "$T/dst/clean/Photo.JPG"
+          test "$(find "$T/dst" -type f | wc -l)" = 1
+          test -z "$(rsync -rcnm --from0 --files-from="$T/list" --out-format='%i' "$T/src/" "$T/dst/")"
+          echo "ACTUAL_RSYNC_EXCLUSION_AND_CHECKSUM_TEST_PASSED"
+          systemctl --user show immich-personal-mixed-audit immich-synology-media-v3 immich-synology-homes-v4 immich-synology-shared-queue -p Id -p SubState -p Result
+          cat "$W/personal-mixed-audit.log"
+          tr '\r' '\n' < "$W/nas-restore-media.log" | tail -1
           
