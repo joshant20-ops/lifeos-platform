@@ -12,42 +12,30 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Identify actual rsync phase and current file size
+      - name: Confirm current personal transfer phase for accurate monitor
         shell: bash
         run: |
           set -Eeuo pipefail
-          test "$(hostname -s)" = Docker
           W="$HOME/.local/state/ssd4-recovery"
-          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          test "$(hostname -s)" = Docker
           sudo -n python3 - <<'PY'
-          import pathlib,os,stat,time
-          def collect():
-              out={}
-              for p in pathlib.Path('/proc').iterdir():
-                  if not p.name.isdigit(): continue
-                  try:
-                      if (p/'comm').read_text().strip()!='rsync': continue
-                      args=(p/'cmdline').read_bytes().split(b'\0')
-                      if not any(b'/mnt/synology/' in x or b'/new-nfs/' in x for x in args): continue
-                      io=dict(x.split(':',1) for x in (p/'io').read_text().splitlines())
-                      fd=[]
-                      for f in (p/'fd').iterdir():
-                          try:
-                              target=os.readlink(f)
-                              if not ('/mnt/synology/' in target or '/new-nfs/' in target): continue
-                              s=f.stat()
-                              if not stat.S_ISREG(s.st_mode): continue
-                              pos=int((p/'fdinfo'/f.name).read_text().split('pos:',1)[1].split()[0])
-                              fd.append((s.st_size,pos))
-                          except (OSError,ValueError,IndexError): pass
-                      out[p.name]=(int(io['rchar']),int(io['wchar']),fd)
-                  except (OSError,ValueError,KeyError): continue
-              return out
-          a=collect();time.sleep(10);b=collect()
-          for pid,(r,w,fd) in b.items():
-              old=a.get(pid,(r,w,[]))
-              print('PID',pid,'read_delta_MB',round((r-old[0])/1e6,2),'write_delta_MB',round((w-old[1])/1e6,2),'active_files_size_and_offset_MB',[(round(n/1e6,2),round(p/1e6,2)) for n,p in fd])
+          import pathlib
+          for p in pathlib.Path('/proc').iterdir():
+              if not p.name.isdigit(): continue
+              try:
+                  if (p/'comm').read_text().strip()!='rsync': continue
+                  args=(p/'cmdline').read_bytes().split(b'\0')
+                  if not any(b'/mnt/synology/' in x or b'/new-nfs/' in x for x in args): continue
+                  print('RSYNC_PID',p.name,'FLAGS',[x.decode('ascii','replace') for x in args[1:] if x.startswith(b'-') and b'=' not in x and b'/' not in x])
+              except OSError: pass
           PY
-          python3 "$W/immich-transfer-status.py"
-          REMOTE_STATE=$(ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n systemctl show immich-ssd4-shared-copy-guard -p SubState -p Result')
-          printf '%s\n' "$REMOTE_STATE"
+          python3 - "$W/nas-restore-media.log" <<'PY'
+          import pathlib,sys,re
+          p=pathlib.Path(sys.argv[1])
+          data=p.read_bytes()
+          for line in data.splitlines():
+              if re.match(rb'^(COPY|VERIFY|CHECKSUM|START|COMPLETE|TRANSFER|DONE|FAILED|VERIFICATION|FINISHED)[A-Z_ ]*(?: |$)',line):
+                  print(line[:180].decode(errors='replace'))
+          PY
+          echo "=== monitor parser ==="
+          grep -nE 'nas-restore-media.log|stage ETA|Current speed|Copying|Verified|progress|ETA' "$W/immich-transfer-status.py" | head -45
