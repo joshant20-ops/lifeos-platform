@@ -1,4 +1,4 @@
-name: Diagnose native restore helper deployment (#2164)
+name: Identify restore network and native startup state (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -12,21 +12,27 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Read deployment error and supported network methods
+      - name: Identify actual network and read permitted lifecycle log
         shell: bash
         run: |
           set -Eeuo pipefail
           W="$HOME/.local/state/ssd4-recovery"
           ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'python3 -' <<'PY'
-          import json,subprocess,re
+          import json,subprocess,os
           def mid(*a): return json.loads(subprocess.check_output(["midclt","call",*a],stderr=subprocess.PIPE))
+          a=mid("docker.network.query")
+          for n in a: print("NET",{k:n.get(k) for k in ("name","id","driver","scope","internal")})
           c=mid("app.config","immich")
-          j=mid("core.get_jobs",'[["id","=",1596]]')[0]
-          e=str(j.get("error",""))
-          for s in (c["postgres"]["password"],c.get("redis",{}).get("password")):
-              if s:e=e.replace(s,"[redacted]")
-          print("ERROR",e[:2500])
-          ms=mid("core.get_methods")
-          print("NETWORK_METHODS",[x for x in ms if ("network" in x and ("docker" in x or "app." in x))])
-          print("APP_LIFECYCLE",[(x["name"],x["state"]) for x in mid("app.query")])
+          p="/var/log/app_lifecycle.log"
+          if os.access(p,os.R_OK):
+              for l in open(p,errors="replace").read().splitlines()[-80:]:
+                  if "immich-db-restore-2164" not in l and not any(k in l.lower() for k in ("network","error","failed")):continue
+                  for s in (c["postgres"]["password"],c.get("redis",{}).get("password")):
+                      if s:l=l.replace(s,"[redacted]")
+                  if any(x in l.lower() for x in ("password","token","secret","environment")):continue
+                  print("LIFECYCLE",l[:500])
+          else: print("LIFECYCLE_LOG_NEEDS_ADMIN")
+          a=mid("app.get_instance","immich")
+          print("CONTAINERS",[(x["service_name"],x["state"]) for x in a["active_workloads"]["container_details"]])
+          print("PGDATA_ROOT",os.path.isdir("/mnt/MediaPool4TB/ImmichNativePG2164"))
           PY
