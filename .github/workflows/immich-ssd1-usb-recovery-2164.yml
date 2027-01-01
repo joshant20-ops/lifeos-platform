@@ -12,45 +12,82 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Read-only inspection of actual stopped Immich guest disk
+      - name: Reversibly prepare stopped guest for maintenance boot without Docker
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
           set -Eeuo pipefail
+          umask 077
           test "$(hostname -s)" = TowerPC
           test "$(qm status 101)" = 'status: stopped'
           FILE=$(pvesm path local:101/vm-101-disk-1.qcow2)
           test "$FILE" = /var/lib/vz/images/101/vm-101-disk-1.qcow2
+          test "$(findmnt -n -o SOURCE -M /mnt/immich-backup)" = "$(readlink -f /dev/disk/by-id/ata-WDC_WD1005FBYZ-01YCBB2_WD-WMC6M0H9UJ18-part1)"
+          BACK=/mnt/immich-backup/Immich-VM-Recovery-20261229-053852/101/vm-101-disk-1.qcow2
+          test "$(stat -c %s "$BACK")" = 32217432064
           test "$(cat /sys/class/block/nbd15/size)" = 0
           test ! -e /sys/class/block/nbd15/pid
-          M=$(mktemp -d /mnt/immich-live-inspect.XXXXXX)
+          M=$(mktemp -d /mnt/immich-maintenance.XXXXXX)
           cleanup() {
             if mountpoint -q "$M"; then umount "$M"; fi
             if test -e /sys/class/block/nbd15/pid; then qemu-nbd --disconnect /dev/nbd15; fi
             rmdir "$M"
           }
           trap cleanup EXIT
-          qemu-nbd --read-only --format=qcow2 --connect=/dev/nbd15 "$FILE"
+          # Work only on the identified clean, stopped live guest OS disk.
+          qemu-nbd --format=qcow2 --connect=/dev/nbd15 "$FILE"
           udevadm settle --timeout=10
-          lsblk -o NAME,RO,SIZE,FSTYPE /dev/nbd15
-          test "$(blockdev --getro /dev/nbd15)" = 1
           test "$(blkid -s TYPE -o value /dev/nbd15p2)" = ext4
+          test "$(blkid -s UUID -o value /dev/nbd15p2)" = 7b8b5f6e-05a9-4800-86cb-ec4f7cd59155
+          dumpe2fs -h /dev/nbd15p2 2>/dev/null | grep -Eq '^Filesystem state:[[:space:]]+clean$'
+          if dumpe2fs -h /dev/nbd15p2 2>/dev/null | grep -q 'needs_recovery'; then exit 1; fi
+          test "$(qm status 101)" = 'status: stopped'
+          mount -t ext4 -o rw /dev/nbd15p2 "$M"
+          python3 - "$M" <<'PY'
+          import os, pathlib, shutil, sys
+          m=pathlib.Path(sys.argv[1])
+          f=m/'etc/fstab'
+          text=f.read_text()
+          old='192.168.0.36:/mnt/MediaPool/Immich'
+          new='truenas.lan:/mnt/MediaPool4TB/Immich'
+          active=[x for x in text.splitlines() if x.strip() and not x.lstrip().startswith('#') and len(x.split())>1 and x.split()[1]=='/mnt/immich']
+          assert len(active)==1 and active[0].split()[0]==old
+          assert not (m/'etc/immich-recovery/allow-start').exists()
+          units=['docker.service','docker.socket','immich.service']
+          target=[m/'etc/systemd/system'/f'{u}.d'/'99-immich-recovery-hold.conf' for u in units]
+          assert not any(p.exists() or p.is_symlink() for p in target)
+          backup=m/'etc/immich-recovery'
+          assert not backup.exists()
+          backup.mkdir(mode=0o700)
+          shutil.copy2(f,backup/'fstab.original')
+          # Install holds first, so failure during preparation cannot start containers.
+          for p in target:
+              p.parent.mkdir(mode=0o755,exist_ok=True)
+              p.write_text('[Unit]\nConditionPathExists=/etc/immich-recovery/allow-start\n')
+              p.chmod(0o644)
+          line=active[0]
+          updated=text.replace(line,'# Original recovery source: '+line+'\n'+new+' /mnt/immich nfs noauto,_netdev,nofail,vers=4.1 0 0',1)
+          tmp=f.with_name('fstab.immich-recovery.tmp')
+          shutil.copy2(f,tmp)
+          tmp.write_text(updated)
+          os.replace(tmp,f)
+          assert (backup/'fstab.original').read_text()==text
+          assert all(p.read_text()=='[Unit]\nConditionPathExists=/etc/immich-recovery/allow-start\n' for p in target)
+          assert new in f.read_text()
+          print('MAINTENANCE_HOLD_VERIFIED: Docker service/socket and Immich service; original fstab saved')
+          print('NEW_NFS_MANUAL_MOUNT: '+new)
+          PY
+          sync
+          umount "$M"
+          # Read back after unmount to prove on-disk changes persisted.
           mount -t ext4 -o ro,noload /dev/nbd15p2 "$M"
-          test -f "$M/etc/fstab"
-          echo '=== Guest fstab ==='
-          grep -Ev '^[[:space:]]*(#|$)' "$M/etc/fstab"
-          echo '=== Guest storage configuration (nonsecret paths only) ==='
-          grep -E '^(UPLOAD_LOCATION|DB_DATA_LOCATION|IMMICH_VERSION)=' "$M/opt/immich/.env"
-          grep -E '(/data|/import-synology|restart:|image:)' "$M/opt/immich/docker-compose.yml"
-          echo '=== Docker and Immich boot units ==='
-          find "$M/etc/systemd/system" -maxdepth 3 \( -iname '*docker*' -o -iname '*immich*' -o -iname '*containerd*' \) -printf '%P -> %l\n'
-          echo '=== Network configuration ==='
-          grep -hE '^(auto |allow-hotplug |iface |[[:space:]]+address |[[:space:]]+gateway )' "$M/etc/network/interfaces" "$M/etc/network/interfaces.d/"* 2>/dev/null || true
-          echo '=== DB metadata ==='
-          test -f "$M/opt/immich/postgres/PG_VERSION" && cat "$M/opt/immich/postgres/PG_VERSION"
-          du -sh "$M/opt/immich/postgres"
-          echo '=== Root filesystem state ==='
-          dumpe2fs -h /dev/nbd15p2 2>/dev/null | grep -E 'Filesystem state:|Filesystem features:|Last mount time:|Last write time:'
+          grep -F 'truenas.lan:/mnt/MediaPool4TB/Immich /mnt/immich nfs noauto' "$M/etc/fstab"
+          for unit in docker.service docker.socket immich.service; do
+            grep -Fx 'ConditionPathExists=/etc/immich-recovery/allow-start' "$M/etc/systemd/system/$unit.d/99-immich-recovery-hold.conf"
+          done
+          test ! -e "$M/etc/immich-recovery/allow-start"
+          test "$(qm status 101)" = 'status: stopped'
+          echo "VM101 remains stopped; no database files modified."
           REMOTE
