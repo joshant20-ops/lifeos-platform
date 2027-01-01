@@ -1,4 +1,4 @@
-name: SSD3 rollback verification and TrueNAS boot (#2164)
+name: TrueNAS guest storage inspection (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,11 +8,11 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  verify-and-boot:
+  inspect:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 40
+    timeout-minutes: 3
     steps:
-      - name: Verify all six backup images then boot only TrueNAS
+      - name: Inspect TrueNAS guest and replacement drive without modifying storage
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -20,40 +20,33 @@ jobs:
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'REMOTE'
           set -Eeuo pipefail
           test "$(hostname -s)" = TowerPC
-          umask 077
-          W="$HOME/.local/state/ssd4-recovery"
-          C="$W/pre-ssd3-truenas-20270101"
-          D=/dev/disk/by-id/ata-WDC_WD40EFZZ-68CPAN0_WD-WX12DA6KKD29
-          B=/mnt/immich-backup/Immich-VM-Recovery-20261229-053852
-          guard() {
-            test "$(lsblk -dn -o SERIAL "$D" | xargs)" = WD-WX12DA6KKD29
-            test "$(lsblk -dn -b -o SIZE "$D")" = 4000787030016
-            test "$(lsblk -nr -o NAME "$D" | wc -l)" = 1
-            test -z "$(lsblk -nr -o MOUNTPOINTS "$D" | tr -d '[:space:]')"
-            test ! -b /dev/disk/by-id/ata-SSD_4TB_001564
-            test ! -b /dev/disk/by-id/ata-SSD_4TB_001075
-            test ! -b /dev/disk/by-id/ata-P3-2TB_9P50427000681
-            test "$(sudo -n /usr/sbin/qm status 100)" = 'status: stopped'
-            test "$(sudo -n /usr/sbin/qm status 101)" = 'status: stopped'
-            sudo -n /usr/sbin/qm config 100 | cmp - "$C/vm-100-after.conf"
-            sudo -n /usr/sbin/qm config 101 | cmp - "$C/vm-101.conf"
-            test "$(findmnt -n -o SOURCE -M /mnt/immich-backup)" = "$(readlink -f /dev/disk/by-id/ata-WDC_WD1005FBYZ-01YCBB2_WD-WMC6M0H9UJ18-part1)"
-            test -z "$(sudo -n /usr/sbin/zpool list -H -o name)"
-            test "$(systemctl show immich-media-recovery.service -p MainPID --value)" = 0
-            if pgrep -x badblocks || pgrep -x rsync; then exit 1; fi
-            grep -Fx 'State: QUALIFICATION PASSED' "$W/ssd3-qualification/progress.txt"
-          }
-          guard
-          cd "$B"
-          echo VERIFYING_VM_BACKUPS
-          sudo -n /usr/bin/sha256sum -c SHA256SUMS | tee "$C/backup-verification.log"
+          sudo -n /usr/sbin/qm status 100
+          sudo -n /usr/sbin/qm status 101
+          C="$HOME/.local/state/ssd4-recovery/pre-ssd3-truenas-20270101"
           test "$(grep -c ': OK$' "$C/backup-verification.log")" = 6
-          echo ROLLBACK_IMAGES_VERIFIED
-          guard
-          echo START_TRUE_NAS_ONLY
-          sudo -n /usr/sbin/qm start 100
-          sleep 15
-          test "$(sudo -n /usr/sbin/qm status 100)" = 'status: running'
-          test "$(sudo -n /usr/sbin/qm status 101)" = 'status: stopped'
-          echo TRUENAS_RUNNING_IMMICH_STOPPED
+          echo BACKUPS_VERIFIED
+          D=/dev/disk/by-id/ata-WDC_WD40EFZZ-68CPAN0_WD-WX12DA6KKD29
+          lsblk -o NAME,SIZE,RO,MODEL,SERIAL,FSTYPE,MOUNTPOINTS "$D"
+          echo VM100_CONFIG
+          sudo -n /usr/sbin/qm config 100 | grep -E '^(agent|name|scsi[01]|net0|onboot):'
+          echo VM101_CONFIG
+          sudo -n /usr/sbin/qm config 101 | grep -E '^(agent|name|virtio0|net0|onboot):'
+          echo GUEST_AGENT
+          if timeout 12 sudo -n /usr/sbin/qm agent 100 ping; then
+            timeout 12 sudo -n /usr/sbin/qm agent 100 network-get-interfaces || true
+            echo GUEST_DISK_QUERY
+            timeout 20 sudo -n /usr/sbin/qm guest exec 100 -- /usr/bin/lsblk -b -o NAME,SIZE,TYPE,FSTYPE,MODEL,SERIAL,MOUNTPOINTS || true
+            echo GUEST_POOL_QUERY
+            timeout 20 sudo -n /usr/sbin/qm guest exec 100 -- /usr/sbin/zpool status || true
+            echo GUEST_MANAGED_POOL_QUERY
+            timeout 20 sudo -n /usr/sbin/qm guest exec 100 -- /usr/bin/midclt call pool.query '[]' '{"select":["id","name","status","path"]}' || true
+            echo GUEST_UNUSED_DISKS
+            timeout 20 sudo -n /usr/sbin/qm guest exec 100 -- /usr/bin/midclt call disk.get_unused || true
+          else
+            echo GUEST_AGENT_UNAVAILABLE
+          fi
+          echo KNOWN_GUEST_NEIGHBOUR
+          MAC=$(sudo -n /usr/sbin/qm config 100 | sed -nE 's/^net0: [^=]+=([0-9A-Fa-f:]{17}).*/\1/p')
+          if test -n "$MAC"; then ip neigh show | grep -iF "$MAC" || true; fi
+          getent ahostsv4 truenas truenas-scale truenas.tailor || true
           REMOTE
