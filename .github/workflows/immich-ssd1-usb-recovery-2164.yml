@@ -12,15 +12,15 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Read-only verification of both TrueNAS pool identities and media progress
+      - name: Current media transfer ETA and read-only USB inventory
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
           W="$HOME/.local/state/ssd4-recovery"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'midclt call pool.query' | python3 -c 'import json,sys; a=json.load(sys.stdin); print(json.dumps([{k:p.get(k) for k in ("name","guid","status","healthy","warning","status_detail","allocated","size","free")} for p in a],indent=2))'
+          date -Is
           systemctl --user show immich-synology-media-v3 -p Id -p SubState -p Result -p MainPID
           tr '\r' '\n' < "$W/nas-restore-media.log" | grep -E 'MEDIA_|[0-9]+%|rsync error|FAILED_LINE' | tail -3 || true
-          findmnt -M "$W/new-nfs" -t nfs4 -o SOURCE,TARGET,FSTYPE
-          df -h "$W/new-nfs"
+          df -h "$W/new-nfs" /mnt/synology
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'lsblk -d -o NAME,RO,SIZE,MODEL,SERIAL,TRAN; lsblk -o NAME,RO,SIZE,FSTYPE,MOUNTPOINTS'
