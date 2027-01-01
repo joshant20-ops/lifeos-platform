@@ -12,133 +12,30 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Install and test read-only combined media-transfer progress monitor
+      - name: Identify connected SSD4 without writing or mounting it
         shell: bash
         run: |
           set -Eeuo pipefail
-          umask 077
           test "$(hostname -s)" = Docker
-          W="$HOME/.local/state/ssd4-recovery"
-          cat > "$W/immich-transfer-status.py" <<'PY'
-          #!/usr/bin/env python3
-          """Read-only progress monitor. All estimates exclude checksums and import."""
-          import datetime, json, os, pathlib, re, shlex, subprocess
-          W=pathlib.Path.home()/".local/state/ssd4-recovery"
-          GIB=2**30
-          names=["Joshan / Photos","Joshan / other","Arpana","Preanka","Bharat","admin","Shared photo"]
-          initial=[77.35,7.62,49.58,43.09,0.01,0,264.69]
-          rows={n:{"total":v*GIB,"done":0,"pct":0,"speed":0,"eta":"","state":"Queued"} for n,v in zip(names,initial)}
-          progress=re.compile(r'^\s*([\d,.]+)([KMGTPE]?)\s+(\d+)%\s+([\d,.]+)([KMGTPE]?)B/s\s+([\d:]+)')
-          clean=re.compile(r'CLEAN_MEDIA=\d+ CLEAN_GIB=([\d.]+)')
-          def amount(n,u):
-              return float(n.replace(",",""))*1000**(" KMGTPE".index(u or " "))
-          def read(file):
-              try:return file.read_text(errors="replace").splitlines()
-              except OSError:return []
-          def unit(name):
-              try:
-                  p=subprocess.run(["systemctl","--user","show",name,"-p","SubState","-p","Result"],capture_output=True,text=True,timeout=4)
-                  return dict(x.split("=",1) for x in p.stdout.splitlines() if "=" in x)
-              except (OSError,subprocess.TimeoutExpired):return {}
-          def phase(r,line):
-              m=progress.match(line)
-              if m:
-                  value,power,pct,speed,sp,eta=m.groups()
-                  r.update(done=amount(value,power),pct=int(pct),speed=amount(speed,sp),eta=eta,state="Copying")
-                  if r["pct"]>=100:r["state"]="Copy complete / verifying"
-                  return True
-              return False
-          def verified(r):
-              r["state"]="Verified"
-              r["pct"]=100
-          def failed(r):r["state"]="FAILED / review log"
-          def gb(n):return f"{n/1e9:,.2f} GB"
-          def duration(s):
-              m=int(s/60+0.5)
-              return f"{m//60}h {m%60:02d}m" if m>=60 else f"{m}m"
-          def bar(n):
-              fill=max(0,min(30,int(n*30/100)))
-              return "["+"#"*fill+"-"*(30-fill)+"]"
-          p=rows[names[0]]
-          for line in read(W/"nas-restore-media.log"):
-              if phase(p,line):continue
-              if line.startswith("MEDIA_CHECKSUM_VERIFIED"):verified(p)
-          s=unit("immich-synology-media-v3")
-          if s.get("Result") not in (None,"success"):failed(p)
-          if s.get("SubState")=="running" and p["state"]=="Queued":p["state"]="Preparing"
-          audit=read(W/"personal-mixed-audit.log")
-          for line in audit:
-              m=clean.search(line)
-              if m and "SCAN_ERRORS=0" in line:p["total"]=float(m.group(1))*GIB
-          mapping={"Joshan":names[1],"Arpana":"Arpana","Preanka":"Preanka","Bharat":"Bharat","admin":"admin"}
-          current=None; pending=None
-          for line in read(W/"homes-media-restore.log"):
-              m=clean.search(line)
-              if m:pending=float(m.group(1))*GIB
-              if line.startswith("HOME_MEDIA_COPY_STARTED "):
-                  who=line.split()[1]
-                  current=rows.get(mapping.get(who))
-                  if current is not None:
-                      if pending is not None:current["total"]=pending
-                      current.update(done=0,pct=0,speed=0,eta="",state="Preparing")
-                  pending=None
-              elif line.startswith("HOME_MEDIA_CHECKSUM_VERIFIED "):
-                  who=line.split()[1]
-                  if who in mapping:verified(rows[mapping[who]])
-              elif line.startswith(("HOME_MEDIA_COPY_FAILED ","HOME_MEDIA_VERIFICATION_FAILED ","HOME_MEDIA_SCAN_FAILED ")):
-                  who=line.split()[1]
-                  if who in mapping:failed(rows[mapping[who]])
-              elif current is not None:phase(current,line)
-          hstate=unit("immich-synology-homes-v4")
-          qstate=unit("immich-synology-shared-queue")
-          qlog=read(W/"shared-photo-queue.log")
-          shared=rows["Shared photo"]
-          if any(line.startswith("SHARED_PHOTO_COPY_LAUNCHED") for line in qlog):
-              try:
-                  # Use the already authorised Pi5->Tower SSH and QEMU guest agent.
-                  cmd=r"""systemctl show immich-shared-photo-copy -p SubState -p Result; p=/var/lib/immich-recovery/shared-photo-copy.log; if test -f "$p"; then grep -a '^CLEAN_MEDIA=' "$p" | tail -1; tail -c 32768 "$p" | tr '\r' '\n' | grep -E '^[[:space:]]*[0-9,.]+[KMGTPE]?[[:space:]]+[0-9]+%|^SHARED_PHOTO_CHECKSUM_VERIFIED|^SHARED_PHOTO_COPY_STARTED|^COPY_FAILED_LINE' | tail -10; fi"""
-                  remote=shlex.join(["sudo","-n","qm","guest","exec","101","--timeout","10","--","/bin/bash","-c",cmd])
-                  result=subprocess.run(["ssh","-T","-o","BatchMode=yes","-o","StrictHostKeyChecking=yes","-o","ConnectTimeout=5","joshan@TowerPC.Tailor",remote],capture_output=True,text=True,timeout=15,check=True)
-                  info=json.loads(result.stdout)
-                  if info.get("exitcode")!=0:raise RuntimeError("guest status failed")
-                  shared["state"]="Preparing"
-                  for line in info.get("out-data","").splitlines():
-                      m=clean.search(line)
-                      if m:shared["total"]=float(m.group(1))*GIB
-                      if phase(shared,line):continue
-                      if line.startswith("SHARED_PHOTO_CHECKSUM_VERIFIED"):verified(shared)
-                      if line.startswith("COPY_FAILED_LINE") or line.startswith("Result=exit-code"):failed(shared)
-              except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):shared["state"]="Status unavailable"
-          elif qstate.get("Result") not in (None,"success"):failed(shared)
-          # Verified collections count towards completed size even if some files existed beforehand.
-          # Live progress is rsync-reported bytes. Remaining estimates use inventory until live lists are generated.
-          total=sum(max(r["total"],r["done"]) for r in rows.values())
-          done=sum(max(r["total"],r["done"]) if r["state"]=="Verified" else r["done"] for r in rows.values())
-          remaining=sum(0 if r["state"]=="Verified" else max(0,r["total"]-r["done"]) for r in rows.values())
-          pct=100*done/max(total,1)
-          live=[(n,r) for n,r in rows.items() if r["state"]=="Copying" and r["speed"]>0]
-          speed=live[-1][1]["speed"] if live else next((r["speed"] for r in reversed(list(rows.values())) if r["speed"]>0),0)
-          print(datetime.datetime.now().astimezone().strftime("%a %d %b %Y %H:%M:%S %Z"))
-          print("===== IMMICH / SYNOLOGY MEDIA TRANSFER =====")
-          print(f"{bar(pct)} {pct:5.1f}% (estimated)")
-          print(f"Processed/verified: {gb(done)} / {gb(total)} estimated")
-          print(f"Remaining media:    {gb(remaining)} estimated")
-          if speed>0 and remaining>0:
-              print(f"{'Current' if live else 'Last'} speed:        {speed/1e6:.2f} MB/s")
-              print(f"Overall copy ETA:   {duration(remaining/speed)} (approx.)")
-          elif remaining:print("Overall copy ETA:   waiting for speed measurement")
-          else:print("Overall copy ETA:   no estimated copy bytes remaining")
-          print("ETA excludes checksum passes, database import and indexing.")
-          print()
-          for n,r in rows.items():
-              print(f"{n:16} {gb(r['done']):>12} / {gb(max(r['total'],r['done'])):>12}   {r['state']}")
-              if r["state"]=="Copying":print(f"  {bar(r['pct'])} {r['pct']:3d}%   {r['speed']/1e6:.2f} MB/s   stage ETA {r['eta']}")
-          if hstate.get("Result") not in (None,"success"):print("WARNING: home queue failed; inspect homes-media-restore.log")
-          if qstate.get("Result") not in (None,"success"):print("WARNING: shared queue failed; inspect shared-photo-queue.log")
-          print()
-          print("Mixed-document folders excluded; original Synology files remain protected.")
-          PY
-          chmod 700 "$W/immich-transfer-status.py"
-          python3 -m py_compile "$W/immich-transfer-status.py"
-          python3 "$W/immich-transfer-status.py"
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          test "$(hostname -s)" = TowerPC
+          echo "=== DISKS ==="
+          lsblk -e7 -o NAME,SIZE,RO,TYPE,MODEL,SERIAL,TRAN,FSTYPE,UUID,MOUNTPOINTS
+          echo "=== USB IDENTITIES ==="
+          while read -r dev tran; do
+            if test "$tran" = usb; then
+              echo "$dev"
+              timeout 12 smartctl -d sat -i "$dev" 2>/dev/null | grep -E 'Device Model:|Model Family:|Serial Number:|User Capacity:|SMART support is:' || true
+            fi
+          done < <(lsblk -dpno NAME,TRAN)
+          echo "=== EXPECTED UUID ==="
+          ls -l /dev/disk/by-uuid/1623b3a5-ce5c-4540-ae44-a7b7f66ad754 2>/dev/null || true
+          echo "=== RECOVERY DEVICE / MOUNTS ==="
+          lsblk -o NAME,RO,SIZE,MOUNTPOINTS /dev/nbd0 2>/dev/null || true
+          findmnt -rn -o SOURCE,TARGET | grep -E 'ssd4|immich-backup' || true
+          echo "=== ACTIVE VMS ==="
+          qm status 100
+          qm status 101
+          REMOTE
           
