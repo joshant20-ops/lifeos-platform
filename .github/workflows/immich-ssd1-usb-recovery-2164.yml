@@ -12,85 +12,24 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Schedule guarded maintenance boot after verified failed-drive staging
+      - name: Pause broad transfers for media-only scope and inspect state
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
-          umask 077
-          W="$HOME/.local/state/ssd4-recovery"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          test "$(loginctl show-user "$(id -un)" -p Linger --value)" = yes
-          test "$(systemctl --user show immich-maintenance-after-stage -p MainPID --value)" = 0
-          cat > "$W/immich-maintenance-after-stage.sh" <<'SH'
-          #!/bin/bash
-          set -Eeuo pipefail
-          umask 077
           W="$HOME/.local/state/ssd4-recovery"
-          exec >> "$W/immich-maintenance-after-stage.log" 2>&1
-          trap 'echo "FAILED_LINE=$LINENO $(date -Is)"' ERR
-          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          test "$(hostname -s)" = Docker
-          echo "WAITING_FOR_SSD1_CHECKSUM_VERIFICATION $(date -Is)"
-          for i in $(seq 1 180); do
-            state=$(systemctl --user show immich-ssd1-stage-v2 -p SubState --value)
-            result=$(systemctl --user show immich-ssd1-stage-v2 -p Result --value)
-            test "$result" = success || exit 1
-            if test "$state" = exited; then break; fi
-            test "$state" = running || exit 1
-            sleep 15
-          done
-          test "$state" = exited
-          grep -q '^CHECKSUM_VERIFIED ' "$W/ssd1-restore.log"
-          echo "SSD1_STAGE_VERIFIED $(date -Is)"
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
-          set -Eeuo pipefail
-          test "$(hostname -s)" = TowerPC
-          test "$(qm status 101)" = 'status: stopped'
-          test -f /home/joshan/.local/state/ssd4-recovery/ssd1-stage-verify.txt
-          test ! -s /home/joshan/.local/state/ssd4-recovery/ssd1-stage-verify.txt
-          test "$(cat /sys/class/block/nbd15/size)" = 0
-          # The verified maintenance holds must precede this boot. Recheck them read-only.
-          FILE=$(pvesm path local:101/vm-101-disk-1.qcow2)
-          test "$FILE" = /var/lib/vz/images/101/vm-101-disk-1.qcow2
-          test ! -e /sys/class/block/nbd15/pid
-          M=$(mktemp -d /mnt/immich-preboot.XXXXXX)
-          cleanup() {
-            if mountpoint -q "$M"; then umount "$M"; fi
-            if test -e /sys/class/block/nbd15/pid; then qemu-nbd --disconnect /dev/nbd15; fi
-            rmdir "$M"
-          }
-          trap cleanup EXIT
-          qemu-nbd --read-only --format=qcow2 --connect=/dev/nbd15 "$FILE"
-          udevadm settle --timeout=10
-          test "$(blockdev --getro /dev/nbd15)" = 1
-          mount -t ext4 -o ro,noload /dev/nbd15p2 "$M"
-          for unit in docker.service docker.socket immich.service; do
-            grep -Fx 'ConditionPathExists=/etc/immich-recovery/allow-start' "$M/etc/systemd/system/$unit.d/99-immich-recovery-hold.conf"
-          done
-          test ! -e "$M/etc/immich-recovery/allow-start"
-          grep -Fq 'truenas.lan:/mnt/MediaPool4TB/Immich /mnt/immich nfs noauto' "$M/etc/fstab"
-          cleanup
-          trap - EXIT
-          test "$(cat /sys/class/block/nbd15/size)" = 0
-          test "$(qm status 101)" = 'status: stopped'
-          qm start 101
-          echo 'MAINTENANCE_BOOT_STARTED'
-          for i in $(seq 1 36); do
-            if timeout 5 qm agent 101 ping >/dev/null 2>&1; then
-              qm agent 101 network-get-interfaces
-              qm guest exec 101 -- /bin/bash -c 'test ! -e /etc/immich-recovery/allow-start && ! systemctl is-active --quiet docker.service && ! systemctl is-active --quiet docker.socket && ! systemctl is-active --quiet immich.service && echo MAINTENANCE_HOLD_ACTIVE'
-              exit 0
+          systemctl --user show immich-synology-restore-v2 immich-ssd1-stage-v2 immich-maintenance-after-stage -p Id -p SubState -p Result -p MainPID
+          for unit in immich-maintenance-after-stage immich-synology-restore-v2 immich-ssd1-stage-v2; do
+            if test "$(systemctl --user show "$unit" -p SubState --value)" = running; then
+              systemctl --user stop --no-block "$unit"
+              echo "STOP_REQUESTED=$unit"
             fi
-            sleep 5
           done
-          echo 'QGA_UNAVAILABLE; VM has startup hold; further checks required.'
-          exit 1
-          REMOTE
-          SH
-          chmod 700 "$W/immich-maintenance-after-stage.sh"
-          bash -n "$W/immich-maintenance-after-stage.sh"
-          systemd-run --user --unit=immich-maintenance-after-stage --setenv=HOME="$HOME" --property=RemainAfterExit=yes --property=Nice=19 /bin/bash "$W/immich-maintenance-after-stage.sh"
-          sleep 2
-          systemctl --user show immich-maintenance-after-stage -p Result -p SubState -p MainPID
-          tail -2 "$W/immich-maintenance-after-stage.log"
+          sleep 3
+          systemctl --user show immich-synology-restore-v2 immich-ssd1-stage-v2 immich-maintenance-after-stage -p Id -p SubState -p Result -p MainPID
+          for l in "$W/nas-restore.log" "$W/ssd1-restore.log"; do
+            echo "== $(basename "$l") =="
+            if test -f "$l"; then tr '\r' '\n' < "$l" | grep -E 'COPY_|CHECKSUM_VERIFIED|[0-9]+%|rsync error|FAILED_LINE' | tail -3 || true; fi
+          done
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n /usr/sbin/qm status 101; pgrep -x rsync | wc -l'
