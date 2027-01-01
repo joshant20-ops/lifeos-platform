@@ -1,4 +1,4 @@
-name: Restricted replacement Immich NFS share (#2164)
+name: Verify replacement NFS on both recovery clients (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,51 +8,56 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  create:
+  test:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Create only new verified dataset share with explicit recovery client hosts
+      - name: Mount only new dataset; verify write/read/remove test marker and source capacity
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
           umask 077
           W="$HOME/.local/state/ssd4-recovery"
-          H=192.168.0.205
-          test "$(ssh-keygen -lf "$W/truenas-known-hosts" | awk '{print $2}')" = 'SHA256:DTPgZ6RMxRJg7KWwdM9iJXoIrjImjWJ9bpnFwkXreUw'
-          ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 "truenas_admin@$H" 'python3 -' <<'PY' | tee "$W/new-nfs-share.log"
-          import json, subprocess as s
-          def call(method,*args):
-              return json.loads(s.check_output(["midclt","call",method,*[json.dumps(x) for x in args]],text=True))
-          assert s.check_output(["hostname","-s"],text=True).strip()=="truenas"
-          assert s.check_output(["id","-un"],text=True).strip()=="truenas_admin"
-          pools=call("pool.query")
-          p=next(x for x in pools if x["name"]=="MediaPool4TB")
-          assert p["guid"]=="10674766702986106650" and p["status"]=="ONLINE"
-          assert len(p["topology"]["data"])==1 and p["topology"]["data"][0]["disk"]=="sda"
-          old=next(x for x in pools if x["name"]=="MediaPool")
-          assert old["status"]=="OFFLINE"
-          path="/mnt/MediaPool4TB/Immich"
-          ds=call("pool.dataset.query",[["id","=","MediaPool4TB/Immich"]])
-          assert len(ds)==1 and ds[0]["mountpoint"]==path
-          shares=call("sharing.nfs.query")
-          originals=[x for x in shares if x.get("path")=="/mnt/MediaPool/Immich"]
-          assert len(originals)==1
-          expected_hosts={"192.168.0.201","192.168.0.203"}
-          existing=[x for x in shares if x.get("path")==path]
-          if not existing:
-              data={"path":path,"comment":"Immich replacement - restricted recovery clients","hosts":sorted(expected_hosts),"networks":[],"ro":False,"maproot_user":"root","maproot_group":"root","enabled":True}
-              print("CREATING_NEW_RESTRICTED_SHARE",flush=True)
-              call("sharing.nfs.create",data)
-          shares2=call("sharing.nfs.query")
-          new=[x for x in shares2 if x.get("path")==path]
-          assert len(new)==1
-          n=new[0]
-          assert set(n["hosts"])==expected_hosts and not n["networks"] and n["enabled"] and not n["ro"]
-          assert n["maproot_user"]=="root" and n["maproot_group"]=="root"
-          assert [x for x in shares2 if x.get("path")=="/mnt/MediaPool/Immich"]==originals
-          print("NFS_SHARE_VERIFIED",json.dumps({k:n[k] for k in ("id","path","hosts","networks","enabled","ro","maproot_user","maproot_group")}))
-          print("NFS_SERVICE",call("service.query",[["service","=","nfs"]],{"select":["service","state","enable"]}))
-          print("OLD_SHARE_PRESERVED")
-          PY
+          M="$W/new-nfs"
+          S=192.168.0.205:/mnt/MediaPool4TB/Immich
+          mkdir -p "$M"
+          if ! mountpoint -q "$M"; then
+            sudo -n /usr/bin/mount -t nfs -o vers=4.1,hard,timeo=50,retrans=2 "$S" "$M"
+          fi
+          test "$(findmnt -n -o SOURCE -M "$M")" = "$S"
+          findmnt -n -o SOURCE,FSTYPE,OPTIONS -M "$M"
+          P="$M/.pi5-recovery-probe-20270101"
+          test ! -e "$P"
+          printf '%s\n' "pi5-nfs-write-read-verified" | sudo -n /usr/bin/tee "$P" >/dev/null
+          test "$(sudo -n /usr/bin/cat "$P")" = "pi5-nfs-write-read-verified"
+          sudo -n /usr/bin/rm -- "$P"
+          test ! -e "$P"
+          echo PI5_NFS_WRITE_READ_OK
+          df -h "$M" /mnt/synology
+          echo NAS_PHOTO_SOURCE_SIZE
+          sudo -n /usr/bin/du -sh /mnt/synology/Joshan/Photos
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          test "$(hostname -s)" = TowerPC
+          umask 077
+          W="$HOME/.local/state/ssd4-recovery"
+          M="$W/new-nfs"
+          S=192.168.0.205:/mnt/MediaPool4TB/Immich
+          mkdir -p "$M"
+          if ! mountpoint -q "$M"; then
+            sudo -n /usr/bin/mount -t nfs -o vers=4.1,hard,timeo=50,retrans=2 "$S" "$M"
+          fi
+          test "$(findmnt -n -o SOURCE -M "$M")" = "$S"
+          findmnt -n -o SOURCE,FSTYPE,OPTIONS -M "$M"
+          P="$M/.tower-recovery-probe-20270101"
+          test ! -e "$P"
+          printf '%s\n' "tower-nfs-write-read-verified" | sudo -n /usr/bin/tee "$P" >/dev/null
+          test "$(sudo -n /usr/bin/cat "$P")" = "tower-nfs-write-read-verified"
+          sudo -n /usr/bin/rm -- "$P"
+          test ! -e "$P"
+          echo TOWER_NFS_WRITE_READ_OK
+          test "$(findmnt -n -o SOURCE -M /mnt/immich-backup)" = "$(readlink -f /dev/disk/by-id/ata-WDC_WD1005FBYZ-01YCBB2_WD-WMC6M0H9UJ18-part1)"
+          df -h "$M" /mnt/immich-backup
+          test "$(sudo -n /usr/sbin/qm status 101)" = 'status: stopped'
+          REMOTE
