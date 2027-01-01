@@ -12,72 +12,44 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 5
     steps:
-      - name: Check native schema and create verified database rollback archive
+      - name: Prepare empty native Apps pool without touching existing Immich data
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
           W="$HOME/.local/state/ssd4-recovery"
-          echo ==== CATALOG SCHEMA ====
           ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'bash -s' <<'NAS'
           set -Eeuo pipefail
-          midclt call catalog.get_app_details immich '{"train":"community"}' | python3 -c 'import json,sys; d=json.load(sys.stdin); v=d["versions"][d["latest_version"]]; print("VERSION KEYS",list(v)); print("VERSION METADATA",json.dumps({k:x for k,x in v.items() if k not in ("schema","questions","app_readme","readme","changelog","values","app_metadata")})[:5000]); print("QUESTIONS",json.dumps(v.get("schema",{}).get("questions",v.get("questions",[])))[:45000])'
-          echo ==== SHELL APP ACCESS ====
-          id
-          command -v docker || true
-          docker ps --format '{{.Names}}' 2>&1 | head -6 || true
-          echo ==== NAS VM MEMORY ====
-          free -h
+          echo ==== NATIVE APP PARAMETERS ====
+          python3 - <<'PY'
+          import json,subprocess
+          def mid(*a): return json.loads(subprocess.check_output(['midclt','call',*a]))
+          d=mid('catalog.get_app_details','immich','{"train":"community"}')
+          v=d['versions'][d['latest_version']]
+          def walk(q,level=0):
+              s=q['schema']
+              p={k:s[k] for k in ('type','default','required','show_if','immutable','min','max') if k in s}
+              if 'enum' in s and len(s['enum'])<30:p['enum']=[x.get('value') for x in s['enum']]
+              print('  '*level+q.get('variable','?'),json.dumps(p)[:1000])
+              for a in s.get('attrs',[]):walk(a,level+1)
+              for a in s.get('items',[]):walk(a,level+1)
+          for q in v['schema']['questions']:walk(q)
+          print('DEFAULT TOP-LEVEL',list(v.get('values',{})))
+          print('DEFAULT STORAGE',json.dumps(v.get('values',{}).get('storage',{}))[:3000])
+          m=mid('core.get_methods')
+          for k in sorted(m):
+              if k in ('docker.update','pool.snapshot.create','pool.snapshot.clone','app.create','app.update','app.stop','app.start','filesystem.setacl','filesystem.setperm','filesystem.chown') or ('app.' in k and any(x in k for x in ('exec','console','container','backup'))):
+                  print('API', k, json.dumps(m[k].get('accepts',[]))[:1600])
+          assert mid('system.version')=='TrueNAS-SCALE-24.10.2.4'
+          p=mid('pool.query','[["name","=","MediaPool4TB"]]')
+          assert len(p)==1 and p[0]['healthy'] and p[0]['free']>2*1024**4
+          assert mid('app.query')==[]
+          cfg=mid('docker.config')
+          assert cfg['pool'] in (None,'MediaPool4TB')
+          if cfg['pool'] is None:
+              print('APPS_POOL_PREPARATION_JOB',mid('docker.update','{"pool":"MediaPool4TB"}'))
+          else: print('APPS_POOL_ALREADY_CONFIGURED')
+          PY
           NAS
-          echo ==== PREPARE CONSISTENT DATABASE BACKUP ====
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
-          set -eu
-          test "$(hostname -s)" = TowerPC
-          qm config 100 | grep -E '^(balloon|memory|cores|onboot):'
-          qm config 101 | grep -E '^(balloon|memory|cores|onboot):'
-          script=$(cat <<'GUEST'
-          set -Eeuo pipefail
-          test "$(hostname -s)" = ImmichDebian12VM
-          /usr/local/sbin/immich-recovery-mount-guard
-          umask 077
-          W=/var/lib/immich-recovery/native-migration-2164
-          install -d -m 700 "$W"
-          stamp=$(date -u +%Y%m%dT%H%M%SZ)
-          B="$W/$stamp"
-          install -d -m 700 "$B"
-          docker exec immich_postgres sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT version()"'
-          docker exec immich_postgres sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT extname, extversion FROM pg_extension ORDER BY 1"'
-          # Stop only server/ML, preserving DB, Redis and all originals; restart on any error.
-          restore_service() { docker start immich_server immich_machine_learning >/dev/null || true; }
-          trap restore_service EXIT
-          docker stop -t 35 immich_server immich_machine_learning >/dev/null
-          test "$(docker inspect -f '{{.State.Running}}' immich_server)" = false
-          docker exec immich_postgres sh -c 'pg_dump -Fc --no-owner --no-acl -U "$POSTGRES_USER" -d "$POSTGRES_DB"' > "$B/immich-v2.3.1.dump.partial"
-          test -s "$B/immich-v2.3.1.dump.partial"
-          mv "$B/immich-v2.3.1.dump.partial" "$B/immich-v2.3.1.dump"
-          docker exec -i immich_postgres pg_restore -l < "$B/immich-v2.3.1.dump" > "$B/archive-toc.txt"
-          test "$(grep -c 'TABLE DATA' "$B/archive-toc.txt")" -gt 10
-          docker exec -i immich_postgres pg_restore -f /dev/null < "$B/immich-v2.3.1.dump"
-          docker exec immich_postgres sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT count(*) FROM asset"'
-          cp -a /opt/immich/docker-compose.yml /opt/immich/.env "$B/"
-          chmod 600 "$B/"*
-          # Independent copy in root-only private folder on mounted new pool, never in application-facing directories.
-          T=/mnt/immich/.native-migration-2164
-          test ! -L "$T"
-          install -d -m 700 "$T"
-          test "$(stat -c '%a:%u' "$T")" = 700:0
-          test ! -e "$T/$stamp"
-          install -d -m 700 "$T/$stamp"
-          cp "$B/immich-v2.3.1.dump" "$T/$stamp/"
-          chmod 600 "$T/$stamp/immich-v2.3.1.dump"
-          cmp "$B/immich-v2.3.1.dump" "$T/$stamp/immich-v2.3.1.dump"
-          sha256sum "$B/immich-v2.3.1.dump" "$T/$stamp/immich-v2.3.1.dump"
-          printf '%s\n' "$stamp" > "$W/latest-verified"
-          echo VERIFIED_DATABASE_ARCHIVE
-          du -h "$B/immich-v2.3.1.dump"
-          # Keep old application online until isolated native deployment is ready; no destructive changes.
-          GUEST
-          )
-          result=$(qm guest exec 101 --timeout 145 -- /bin/bash -c "$script")
-          printf '%s\n' "$result" | python3 -c 'import json,sys; j=json.load(sys.stdin); print(j.get("out-data","")); print(j.get("err-data","")); assert j.get("exitcode")==0'
-          REMOTE
+          echo ==== EXISTING APP SERVICE CHECK ====
+          curl -fsS --max-time 8 http://192.168.0.81:2283/api/server/ping; echo
