@@ -12,7 +12,7 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Inspect isolated database audit feasibility and managed restore progress
+      - name: Audit PostgreSQL on its isolated copy using existing exact container image
         shell: bash
         run: |
           set -eu
@@ -20,43 +20,46 @@ jobs:
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
           set -eu
           script=$(cat <<'GUEST'
-          set -eu
+          set -Eeuo pipefail
+          test "$(hostname -s)" = ImmichDebian12VM
           test "$(systemctl is-active docker)" = inactive
+          W=/var/lib/immich-recovery
+          test -d "$W/postgres-before-start"
+          test -z "$(rsync -aHAXcn --numeric-ids --itemize-changes /opt/immich/postgres/ "$W/postgres-before-start/")"
+          test ! -e "$W/pg-audit-data"
+          cp -a --reflink=auto "$W/postgres-before-start" "$W/pg-audit-data"
+          install -d -m 0700 "$W/pg-audit"
+          IMAGE='ghcr.io/immich-app/postgres@sha256:bcf63357191b76a916ae5eb93464d65c07511da41e3bf7a8416db519b40b1c23'
+          ctr -n moby images ls -q | grep -Fx "$IMAGE"
+          cat > "$W/pg-audit/check.sh" <<'SH'
+          #!/bin/bash
+          set -Eeuo pipefail
+          umask 077
+          export PATH="/usr/lib/postgresql/14/bin:$PATH"
+          command -v gosu pg_ctl psql
+          test "$(cat /var/lib/postgresql/data/PG_VERSION)" = 14
+          # The audit database has no network listener, and uses an isolated local socket.
+          DB_USER=$(sed -n 's/^DB_USERNAME=//p' /audit/config.env | head -1)
+          DB_NAME=$(sed -n 's/^DB_DATABASE_NAME=//p' /audit/config.env | head -1)
+          DB_USER=${DB_USER:-postgres}
+          DB_NAME=${DB_NAME:-immich}
+          export PGPASSWORD=$(sed -n 's/^DB_PASSWORD=//p' /audit/config.env | head -1)
+          install -d -m 0700 -o postgres -g postgres /tmp/immich-audit
+          gosu postgres pg_ctl -D /var/lib/postgresql/data -l /tmp/immich-audit/pg.log -o "-c listen_addresses='' -c unix_socket_directories=/tmp/immich-audit -p 55432" -w -t 30 start
+          trap 'gosu postgres pg_ctl -D /var/lib/postgresql/data -w -t 20 stop -m fast >/dev/null' EXIT
+          psql -X -h /tmp/immich-audit -p 55432 -U "$DB_USER" -d "$DB_NAME" -v ON_ERROR_STOP=1 -At <<'SQL'
+          SELECT 'DATABASE_OK|'||current_setting('server_version');
+          SELECT table_name||'|'||string_agg(column_name,',' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_schema='public' AND table_name IN ('assets','asset','users','user','libraries','library','system_metadata','system_config','asset_files','asset_file') GROUP BY table_name ORDER BY table_name;
+          SQL
+          SH
+          chmod 700 "$W/pg-audit/check.sh"
+          # No host networking or published ports; only the scratch DB and read-only config are mounted.
+          ctr -n moby run --rm --mount "type=bind,src=$W/pg-audit-data,dst=/var/lib/postgresql/data,options=rbind:rw" --mount "type=bind,src=$W/pg-audit,dst=/audit,options=rbind:rw" --mount "type=bind,src=/opt/immich/.env,dst=/audit/config.env,options=rbind:ro" "$IMAGE" immich-pg-audit-2164 /bin/bash /audit/check.sh
+          echo ISOLATED_DB_AUDIT_COMPLETE
           systemctl show immich-managed-media-restore -p SubState -p Result
-          tail -c 600 /var/lib/immich-recovery/managed-media-restore.log
-          echo
-          python3 - <<'PY'
-          import json,pathlib,os
-          root=pathlib.Path('/var/lib/docker')
-          for p in (root/'containers').glob('*/config.v2.json'):
-              j=json.loads(p.read_text())
-              if j['Name']!='/immich_postgres':continue
-              print('DB user:',j.get('Config',{}).get('User'))
-              path=root/'image/overlay2/layerdb/mounts'/p.parent.name
-              print('Mount metadata present:',path.is_dir())
-              if path.is_dir():
-                  mid=(path/'mount-id').read_text().strip(); ov=root/'overlay2'/mid
-                  print('Overlay structure:',(ov/'diff').is_dir(),(ov/'lower').is_file(),(ov/'work').is_dir())
-                  dirs=[ov/'diff']+[root/'overlay2'/x for x in (ov/'lower').read_text().strip().split(':')]
-                  print('Layer count:',len(dirs))
-                  for rel in ['usr/local/bin/postgres','usr/lib/postgresql/14/bin/postgres','usr/lib/postgresql/14/bin/pg_ctl','usr/bin/psql','etc/passwd']:
-                      exists=any((x/rel).exists() for x in dirs)
-                      print(rel,exists)
-                      if rel=='etc/passwd':
-                          for x in dirs:
-                              if (x/rel).is_file():
-                                  print('postgres uid/gid:',[l.split(':')[2:4] for l in (x/rel).read_text().splitlines() if l.startswith('postgres:')]);break
-          PY
-          echo "=== containerd ==="
-          systemctl is-active containerd || true
-          ctr namespaces ls -q 2>/dev/null || true
-          ctr -n moby images ls -q 2>/dev/null | head -10 || true
-          echo "=== isolated mount tools ==="
-          command -v unshare chroot mount
-          echo "=== guest disk ==="
-          df -h /
+          tail -c 260 "$W/managed-media-restore.log"
           GUEST
           )
-          result=$(qm guest exec 101 --timeout 60 -- /bin/bash -c "$script")
+          result=$(qm guest exec 101 --timeout 100 -- /bin/bash -c "$script")
           printf '%s\n' "$result" | python3 -c 'import json,sys; j=json.load(sys.stdin); print(j.get("out-data","")); print(j.get("err-data","")); assert j.get("exitcode")==0'
           REMOTE
