@@ -12,28 +12,31 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Identify SSD sourced media and priority transfer status
+      - name: Inspect verified SSD payload manifest and filter
         shell: bash
         run: |
           set -eu
           test "$(hostname -s)" = Docker
           W="$HOME/.local/state/ssd4-recovery"
-          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          date -Is
-          systemctl --user show immich-synology-homes-v4 immich-synology-shared-queue immich-fast-route-coordinator -p Id -p SubState -p Result
-          grep -aE '^(HOME_MEDIA_|LOCAL_REUSED_|WAITING_)' "$W/homes-media-restore.log" | tail -25
-          echo "=== RECOVERY STATE FILES ==="
-          find "$W" -maxdepth 1 -type f -printf '%f %s\n' | sort
-          echo "=== SSD RECOVERY STATE ON TOWER ==="
+          echo "=== SSD SOURCE SCHEMA ==="
+          python3 - "$W" <<'PY'
+          import sqlite3,sys,pathlib
+          w=pathlib.Path(sys.argv[1])
+          db=sqlite3.connect((w/'dedup-v2.sqlite').as_uri()+'?mode=ro',uri=True)
+          for name,sql in db.execute("select name,sql from sqlite_master where type='table'"): print(name,sql)
+          print('TSV field shapes:',[(len(c), c[:8] if i==0 and len(c)==64 else 'redacted') for i,c in enumerate((w/'ssd4-digests.tsv').open().readline().rstrip('\n').split('\t'))])
+          PY
+          echo "=== RECOVERY SCRIPTS ==="
+          cat "$W/media-only-clean.py" "$W/media-clean-list.py"
+          grep -nE 'stage|manifest|sha256|backup-ro|dedup-v2|INSERT|CREATE TABLE' "$W/dedup.py" "$W/archive.py"
+          echo "=== STAGE RECORDS ==="
+          find "$W" -maxdepth 1 -type f -printf '%f %s\n' | grep -Ei 'stage|manifest|content|material|match|dedup|archive'
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
-          hostname -s
-          lsblk -o NAME,SIZE,RO,FSTYPE,MOUNTPOINTS
-          echo "=== Recovery inventory files ==="
-          for w in /var/lib/immich-recovery /mnt/ssd4-repair /home/joshan/.local/state/ssd4-recovery; do
-            if test -d "$w"; then find "$w" -maxdepth 1 -type f -printf '%p %s\n' | sort; fi
+          set -eu
+          findmnt /mnt/ssd4-backup-ro
+          test "$(blockdev --getro /dev/sdd)" = 1
+          test "$(blockdev --getro /dev/sdd1)" = 1
+          for r in /mnt/ssd4-backup-ro/Tailor_1/homes/Preanka /mnt/ssd4-backup-ro/Tailor_1/homes/Bharat; do
+            test -d "$r" && printf 'Present: %s\n' "$r"
           done
           REMOTE
-          echo "=== TrueNAS destination directories ==="
-          M="$W/new-nfs"
-          test "$(findmnt -n -t nfs4 -o SOURCE -M "$M")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
-          sudo -n find "$M" -mindepth 1 -maxdepth 2 -type d -printf '%P\n' | grep -Ei '(^[^/]+$|Preanka|Bharat|ssd4)' | head -60 || true
