@@ -1,4 +1,4 @@
-name: Diagnose NAS retirement guard rejection (#2164)
+name: Revalidate changed-timestamp media and classify folder exclusions (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,47 +8,68 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  diagnose:
+  prepare:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 2
+    timeout-minutes: 3
     steps:
-      - name: Instrument only the existing read-only dry run
+      - name: Preserve document exclusion and rehash current media
         shell: bash
         run: |
           set -Eeuo pipefail
           umask 077
           N=/mnt/synology/Joshan/.immich-recovery-2164
           findmnt -rn -t nfs,nfs4 -o SOURCE,TARGET | grep -Fx "192.168.0.202:/volume1/homes /mnt/synology"
-          test -d "$N"
           python3 - "$N" <<'PY'
-          import sys, pathlib, collections, json
+          import pathlib,sys,tempfile,os,json,hashlib,base64,subprocess
           p=pathlib.Path(sys.argv[1])
-          original=(p/'retirement-first-dry-run.py').read_text()
-          assert 'os.unlink' not in original and 'os.remove' not in original and 'rmtree' not in original
-          src=original.replace('from pathlib import Path','from pathlib import Path\nimport collections,sys\nreasons=collections.Counter()')
+          src=(p/'retirement-first-diagnose.py').read_text()
+          assert 'os.unlink' not in src and 'os.remove' not in src and 'rmtree' not in src
           changes={
-              "assert r['scope']=='shared-photo'":"assert r['scope']=='shared-photo', 'wrong_scope'",
-              "assert all(p not in ('','.','..') and not p.startswith('.') and p.lower() not in EXCLUDE for p in parts)":"assert all(p not in ('','.','..') and not p.startswith('.') and p.lower() not in EXCLUDE for p in parts), 'excluded_path'",
-              "assert parts[-1].rpartition('.')[2].lower() in ALLOW":"assert parts[-1].rpartition('.')[2].lower() in ALLOW, 'extension'",
-              "assert re.fullmatch('[0-9a-f]{64}',r['sha256'])":"assert re.fullmatch('[0-9a-f]{64}',r['sha256']), 'invalid_digest'",
-              "assert stat.S_ISREG(st.st_mode) and name.rpartition('.')[2].lower() in ALLOW":"assert stat.S_ISREG(st.st_mode) and name.rpartition('.')[2].lower() in ALLOW, 'non_media_sibling'",
-              "assert stat.S_ISREG(a.st_mode) and a.st_size==r['size']":"assert stat.S_ISREG(a.st_mode) and a.st_size==r['size'], 'size_or_type'",
-              "assert a.st_mtime_ns==r['mtime_ns'] and a.st_ctime_ns==r['ctime_ns']":"assert a.st_mtime_ns==r['mtime_ns'] and a.st_ctime_ns==r['ctime_ns'], 'timestamp'",
-              "assert (a.st_ino,a.st_size,a.st_mtime_ns,a.st_ctime_ns)==(z.st_ino,z.st_size,z.st_mtime_ns,z.st_ctime_ns)":"assert (a.st_ino,a.st_size,a.st_mtime_ns,a.st_ctime_ns)==(z.st_ino,z.st_size,z.st_mtime_ns,z.st_ctime_ns), 'changed_while_reading'",
-              "assert h.hexdigest()==r['sha256']":"assert h.hexdigest()==r['sha256'], 'hash_mismatch'",
-              "except (OSError,AssertionError,ValueError,KeyError,TypeError):\n        counts['skipped']+=1":"except (OSError,AssertionError,ValueError,KeyError,TypeError) as e:\n        if isinstance(e,AssertionError): reasons[str(e) or 'assertion']+=1\n        elif isinstance(e,OSError): reasons['os_error_'+str(e.errno)+'_line_'+str(sys.exc_info()[2].tb_lineno)]+=1\n        else: reasons[type(e).__name__+'_line_'+str(sys.exc_info()[2].tb_lineno)]+=1\n        counts['skipped']+=1",
-              "print(json.dumps(counts))":"print(json.dumps(counts))\nprint('REJECTION REASONS:',json.dumps(dict(reasons),sort_keys=True))"
+              "reasons=collections.Counter()":"reasons=collections.Counter()\nobservations=collections.Counter()",
+              "assert stat.S_ISREG(st.st_mode) and name.rpartition('.')[2].lower() in ALLOW, 'non_media_sibling'":"""assert stat.S_ISREG(st.st_mode), 'non_regular_sibling'
+                  if name.lower() in {'thumbs.db','desktop.ini','.ds_store'}:
+                      observations['known_system_metadata_seen']+=1
+                      continue
+                  ext=name.rpartition('.')[2].lower()
+                  if ext in {'pdf','doc','docx','odt','rtf','txt','xls','xlsx','csv','ppt','pptx','ods','odp','pages','numbers','key','epub'}:
+                      raise AssertionError('document_sibling')
+                  assert ext in ALLOW, 'other_non_media_sibling'""",
+              "assert a.st_mtime_ns==r['mtime_ns'] and a.st_ctime_ns==r['ctime_ns'], 'timestamp'":"""if (a.st_mtime_ns,a.st_ctime_ns)!=(r['mtime_ns'],r['ctime_ns']):
+                  observations['historical_timestamp_changed']+=1
+              # A changed historical timestamp is not proof of changed file content.
+              # Current full SHA256 and stable fd/path identity remain mandatory.""",
+              "assert (a.st_ino,a.st_size,a.st_mtime_ns,a.st_ctime_ns)==(z.st_ino,z.st_size,z.st_mtime_ns,z.st_ctime_ns), 'changed_while_reading'":"""identity=lambda s:(s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
+              assert identity(a)==identity(z), 'changed_while_reading'
+              assert identity(z)==identity(os.stat(parts[-1],dir_fd=parent,follow_symlinks=False)), 'path_changed_while_reading'""",
+              "print('REJECTION REASONS:',json.dumps(dict(reasons),sort_keys=True))":"print('REJECTION REASONS:',json.dumps(dict(reasons),sort_keys=True))\nprint('OBSERVATIONS:',json.dumps(dict(observations),sort_keys=True))"
           }
+          # The replacement indentation is the actual nested Python indentation.
+          changes["assert stat.S_ISREG(st.st_mode) and name.rpartition('.')[2].lower() in ALLOW, 'non_media_sibling'"]="assert stat.S_ISREG(st.st_mode), 'non_regular_sibling'\n            if name.lower() in {'thumbs.db','desktop.ini','.ds_store'}:\n                observations['known_system_metadata_seen']+=1\n                continue\n            ext=name.rpartition('.')[2].lower()\n            if ext in {'pdf','doc','docx','odt','rtf','txt','xls','xlsx','csv','ppt','pptx','ods','odp','pages','numbers','key','epub'}:\n                raise AssertionError('document_sibling')\n            assert ext in ALLOW, 'other_non_media_sibling'"
+          changes["assert a.st_mtime_ns==r['mtime_ns'] and a.st_ctime_ns==r['ctime_ns'], 'timestamp'"]="if (a.st_mtime_ns,a.st_ctime_ns)!=(r['mtime_ns'],r['ctime_ns']):\n            observations['historical_timestamp_changed']+=1"
+          changes["assert (a.st_ino,a.st_size,a.st_mtime_ns,a.st_ctime_ns)==(z.st_ino,z.st_size,z.st_mtime_ns,z.st_ctime_ns), 'changed_while_reading'"]="identity=lambda s:(s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns)\n        assert identity(a)==identity(z), 'changed_while_reading'\n        assert identity(z)==identity(os.stat(parts[-1],dir_fd=parent,follow_symlinks=False)), 'path_changed_while_reading'"
           for a,b in changes.items():
-              assert a in src, 'unrecognised script version'
+              assert a in src, 'unexpected original script'
               src=src.replace(a,b)
-          compile(src,'retirement-first-diagnose.py','exec')
-          out=p/'retirement-first-diagnose.py.partial'
-          out.write_text(src)
-          out.chmod(0o600)
-          out.replace(p/'retirement-first-diagnose.py')
-          rows=json.loads((p/'retirement-first-batch.json').read_text())
-          print('MANIFEST_RECORDS',len(rows))
-          print('METADATA_FIELD_TYPES',json.dumps({k:dict(collections.Counter(type(r[k]).__name__ for r in rows)) for k in ('size','mtime_ns','ctime_ns','sha256')}))
-          print('DIAGNOSTIC_STAGED')
+          compile(src,'retirement-first-rehash.py','exec')
+          # Isolated fake media inputs: changed historic time + correct hash accepted;
+          # known system metadata ignored; actual document and unknown siblings rejected;
+          # same-size changed contents rejected. No source deletion code exists.
+          with tempfile.TemporaryDirectory() as td:
+              root=pathlib.Path(td)/'photo';root.mkdir()
+              rows=[]
+              for folder,sibling,good in [('clean',None,True),('metadata','Thumbs.db',True),('docs','invoice.pdf',True),('unknown','unknown.bin',True),('mismatch',None,False)]:
+                  d=root/folder;d.mkdir();f=d/'one.jpg';f.write_bytes(b'test')
+                  if sibling:(d/sibling).write_bytes(b'fixture')
+                  rows.append({'scope':'shared-photo','relative_b64':base64.b64encode((folder+'/one.jpg').encode()).decode(),'sha256':hashlib.sha256(b'test' if good else b'xxxx').hexdigest(),'size':4,'mtime_ns':1,'ctime_ns':1})
+              (pathlib.Path(td)/'retirement-first-batch.json').write_text(json.dumps(rows))
+              fixture=src.replace("ROOT='/volume1/photo'","ROOT="+repr(str(root))).replace("W=Path('/volume1/homes/Joshan/.immich-recovery-2164')","W=Path("+repr(td)+")").replace('assert len(rows)==100','assert len(rows)==5')
+              r=subprocess.run([sys.executable,'-c',fixture],capture_output=True,text=True,check=True)
+              lines=r.stdout.splitlines()
+              assert json.loads(lines[0])=={'verified':2,'skipped':3,'bytes':8}
+              assert json.loads(lines[1].split(': ',1)[1])=={'document_sibling':1,'hash_mismatch':1,'other_non_media_sibling':1}
+              assert len(list(root.rglob('one.jpg')))==5
+              print('FIXTURE_TEST_PASSED')
+          out=p/'retirement-first-rehash.py.partial'
+          out.write_text(src);out.chmod(0o600);out.replace(p/'retirement-first-rehash.py')
+          print('REHASH_STAGED')
           PY
