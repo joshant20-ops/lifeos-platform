@@ -12,31 +12,15 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Cancel extra backup at user request; inspect existing offline backup evidence
+      - name: Read-only verification of both TrueNAS pool identities and media progress
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
-          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           W="$HOME/.local/state/ssd4-recovery"
-          systemctl --user show immich-synology-independent-backup -p Result -p SubState -p MainPID
-          if test "$(systemctl --user show immich-synology-independent-backup -p SubState --value)" = running; then
-            systemctl --user stop immich-synology-independent-backup
-          fi
-          systemctl --user show immich-synology-independent-backup immich-synology-media-v3 -p Id -p SubState -p Result -p MainPID
-          tail -3 "$W/independent-media-backup.log"
-          echo '=== Prior Pi5 recovery evidence (manifest metadata only) ==='
-          sudo -n bash -c 'for d in /var/lib/immich-recovery /home/joshan/.local/state/ssd4-recovery; do if test -d "$d"; then find "$d" -maxdepth 2 -type f \( -iname "*match*" -o -iname "*sha1*" -o -iname "*sha256*" -o -iname "*manifest*" -o -iname "*inventory*" \) -printf "%s %p\n"; fi; done'
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
-          set -Eeuo pipefail
-          test "$(hostname -s)" = TowerPC
-          test "$(findmnt -n -o SOURCE -M /mnt/immich-backup)" = "$(readlink -f /dev/disk/by-id/ata-WDC_WD1005FBYZ-01YCBB2_WD-WMC6M0H9UJ18-part1)"
-          test ! -e /mnt/immich-backup/Immich-Synology-Media-20270101 && echo 'EXTRA_BACKUP_NOT_CREATED'
-          echo '=== Prior Tower recovery evidence (manifest metadata only) ==='
-          for d in /mnt/ssd4-repair /home/joshan/.local/state/ssd4-recovery /mnt/immich-backup; do
-            if test -d "$d"; then
-              find "$d" -maxdepth 2 -type f \( -iname '*match*' -o -iname '*sha1*' -o -iname '*sha256*' -o -iname '*manifest*' -o -iname '*inventory*' \) -printf '%s %p\n'
-            fi
-          done
-          test ! -e /dev/disk/by-id/ata-P3-2TB_9P50427000681 && echo 'SSD4_OFFLINE'
-          REMOTE
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'midclt call pool.query' | python3 -c 'import json,sys; a=json.load(sys.stdin); print(json.dumps([{k:p.get(k) for k in ("name","guid","status","healthy","warning","status_detail","allocated","size","free")} for p in a],indent=2))'
+          systemctl --user show immich-synology-media-v3 -p Id -p SubState -p Result -p MainPID
+          tr '\r' '\n' < "$W/nas-restore-media.log" | grep -E 'MEDIA_|[0-9]+%|rsync error|FAILED_LINE' | tail -3 || true
+          findmnt -M "$W/new-nfs" -t nfs4 -o SOURCE,TARGET,FSTYPE
+          df -h "$W/new-nfs"
