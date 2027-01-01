@@ -1,4 +1,4 @@
-name: SSD3 storage deployment preflight (#2164)
+name: SSD3 TrueNAS attach and backup verification (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -12,7 +12,7 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 2
     steps:
-      - name: Verify rollback and exact blank disk before passing through to TrueNAS
+      - name: Attach only qualified HDD to stopped TrueNAS; initiate rollback verification
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -64,4 +64,21 @@ jobs:
           echo DEPLOYMENT_COMMAND_PERMISSION
           if sudo -n -l /usr/sbin/qm set 100 --scsi1 "$D,backup=0" >/dev/null 2>&1; then echo ATTACH_PERMISSION_AVAILABLE; else echo ATTACH_PERMISSION_NOT_AVAILABLE; fi
           if sudo -n -l /usr/sbin/qm start 100 >/dev/null 2>&1; then echo VM_START_PERMISSION_AVAILABLE; else echo VM_START_PERMISSION_NOT_AVAILABLE; fi
+          test "$(sudo -n /usr/sbin/qm config 100 | grep '^scsi1:')" = 'scsi1: /dev/disk/by-id/ata-SSD_4TB_001075,backup=0,size=3907018584K'
+          for id in 100 101; do
+            sudo -n /usr/sbin/qm config "$id" | cmp - "$C/vm-$id.conf"
+          done
+          ! sudo -n /usr/sbin/qm config 102 | grep -F "$D"
+          test -z "$(sudo -n /usr/sbin/wipefs -n "$D")"
+          test "$(lsblk -dn -o RO "$D")" = 0
+          echo BACKUP_MANIFEST
+          sudo -n /usr/bin/cat "$B/SHA256SUMS"
+          echo ATTACH_QUALIFIED_DISK
+          sudo -n /usr/sbin/qm set 100 --scsi1 "$D,backup=0"
+          sudo -n /usr/sbin/qm config 100 > "$C/vm-100-after.conf"
+          grep -F "scsi1: $D,backup=0" "$C/vm-100-after.conf"
+          diff -u "$C/vm-100.conf" "$C/vm-100-after.conf" || true
+          test "$(sudo -n /usr/sbin/qm status 100)" = 'status: stopped'
+          test "$(sudo -n /usr/sbin/qm status 101)" = 'status: stopped'
+          echo ATTACH_VERIFIED
           REMOTE
