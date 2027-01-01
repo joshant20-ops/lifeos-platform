@@ -12,90 +12,35 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Start independent persistent transfer and checksum verification units, no original deletion
+      - name: Verify copy progress and inspect stopped Immich VM live configuration
         shell: bash
         run: |
           set -Eeuo pipefail
-          trap 'echo "FAILED_LINE=$LINENO"' ERR
           test "$(hostname -s)" = Docker
-          umask 077
+          W="$HOME/.local/state/ssd4-recovery"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          W="$HOME/.local/state/ssd4-recovery"
-          M="$W/new-nfs"
-          S=192.168.0.205:/mnt/MediaPool4TB/Immich
-          test "$(findmnt -n -o SOURCE -M "$M")" = "$S"
-          test "$(findmnt -n -t nfs4 -o SOURCE -M /mnt/synology)" = '192.168.0.202:/volume1/homes'
-          echo "LINGER=$(loginctl show-user "$(id -un)" -p Linger --value)"
-          test "$(loginctl show-user "$(id -un)" -p Linger --value)" = yes
-          test -d /mnt/synology/Joshan/Photos
-          for unit in immich-synology-restore-v2 immich-ssd1-stage-v2; do
-            pid=$(systemctl --user show "$unit" -p MainPID --value || true)
-            echo "$unit PID=${pid:-absent}"
-            test "${pid:-0}" = 0
+          systemctl --user show immich-synology-restore-v2 immich-ssd1-stage-v2 -p Id -p SubState -p Result -p MainPID
+          for l in "$W/nas-restore.log" "$W/ssd1-restore.log"; do
+            echo "== $(basename "$l") =="
+            if test -f "$l"; then
+              tr '\r' '\n' < "$l" | grep -E 'COPY_|CHECKSUM_VERIFIED|[0-9]+%|rsync error|FAILED_LINE' | tail -4 || true
+            fi
           done
-          # Directory creation occurs only after verifying exact destination mount.
-          sudo -n /usr/bin/mkdir -p "$M/import-synology/Joshan/Photos" "$M/recovery-ssd1/library"
-          cat > "$W/nas-restore.sh" <<'SH'
-          #!/bin/bash
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
           set -Eeuo pipefail
-          umask 077
-          W="$HOME/.local/state/ssd4-recovery"
-          M="$W/new-nfs"
-          src=/mnt/synology/Joshan/Photos/
-          dst="$M/import-synology/Joshan/Photos/"
-          guard() {
-            test "$(hostname -s)" = Docker
-            test "$(findmnt -n -o SOURCE -M "$M")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
-            test "$(findmnt -n -t nfs4 -o SOURCE -M /mnt/synology)" = '192.168.0.202:/volume1/homes'
-            sudo -n /usr/bin/test -d "$src" && sudo -n /usr/bin/test -d "$dst"
-          }
-          exec >> "$W/nas-restore.log" 2>&1
-          trap 'echo "NAS_FAILED_LINE=$LINENO"' ERR
-          guard
-          echo "COPY_STARTED $(date -Is)"
-          sudo -n /usr/bin/rsync -rt --no-links --no-devices --no-specials --ignore-existing --partial-dir=.immich-rsync-partial --exclude='@eaDir/' --no-inc-recursive --info=progress2,stats2 --human-readable --bwlimit=20000 "$src" "$dst"
-          guard
-          echo "COPY_FINISHED $(date -Is); VERIFYING CONTENT"
-          sudo -n /usr/bin/rsync -rcn --no-links --no-devices --no-specials --exclude='@eaDir/' --exclude='.immich-rsync-partial/' --out-format='%i' "$src" "$dst" > "$W/nas-restore-verify.txt"
-          test ! -s "$W/nas-restore-verify.txt"
-          echo "CHECKSUM_VERIFIED $(date -Is)"
-          SH
-          cat > "$W/ssd1-stage.sh" <<'SH'
-          #!/bin/bash
-          set -Eeuo pipefail
-          umask 077
-          W="$HOME/.local/state/ssd4-recovery"
-          exec >> "$W/ssd1-restore.log" 2>&1
-          trap 'echo "STAGE_FAILED_LINE=$LINENO"' ERR
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'REMOTE'
-          set -Eeuo pipefail
-          umask 077
-          W="$HOME/.local/state/ssd4-recovery"
-          M="$W/new-nfs"
-          src=/mnt/immich-backup/Immich-Media-Recovery/library/
-          dst="$M/recovery-ssd1/library/"
-          guard() {
-            test "$(hostname -s)" = TowerPC
-            test "$(sudo -n /usr/sbin/qm status 101)" = 'status: stopped'
-            test "$(findmnt -n -o SOURCE -M "$M")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
-            test "$(findmnt -n -o SOURCE -M /mnt/immich-backup)" = "$(readlink -f /dev/disk/by-id/ata-WDC_WD1005FBYZ-01YCBB2_WD-WMC6M0H9UJ18-part1)"
-            sudo -n /usr/bin/test -d "$src" && sudo -n /usr/bin/test -d "$dst"
-          }
-          guard
-          echo "COPY_STARTED $(date -Is)"
-          sudo -n /usr/bin/rsync -rt --no-links --no-devices --no-specials --ignore-existing --partial-dir=.immich-rsync-partial --no-inc-recursive --info=progress2,stats2 --human-readable --bwlimit=40000 "$src" "$dst"
-          guard
-          echo "COPY_FINISHED $(date -Is); VERIFYING CONTENT"
-          sudo -n /usr/bin/rsync -rcn --no-links --no-devices --no-specials --exclude='.immich-rsync-partial/' --out-format='%i' "$src" "$dst" > "$W/ssd1-stage-verify.txt"
-          test ! -s "$W/ssd1-stage-verify.txt"
-          echo "CHECKSUM_VERIFIED $(date -Is)"
+          test "$(hostname -s)" = TowerPC
+          test "$(qm status 101)" = 'status: stopped'
+          echo '=== VM storage and network ==='
+          qm config 101 | grep -E '^(name|virtio[0-9]+|scsi[0-9]+|ide[0-9]+|sata[0-9]+|net[0-9]+|agent|onboot|boot):'
+          FILE=$(pvesm path local:101/vm-101-disk-1.qcow2)
+          echo "LIVE_DISK=$FILE"
+          test -f "$FILE"
+          qemu-img info "$FILE"
+          getent hosts truenas.lan
+          echo '=== Available space ==='
+          df -h /var/lib/vz /mnt/immich-backup
+          echo '=== NBD state ==='
+          lsblk -o NAME,SIZE,RO,TYPE,MOUNTPOINTS | grep -E 'nbd|NAME' || true
+          echo '=== Backup image availability ==='
+          find /mnt/immich-backup/Immich-VM-Recovery-20261229-053852 -maxdepth 3 -name 'vm-101-disk-1.qcow2' -printf '%s bytes %p\n'
           REMOTE
-          SH
-          chmod 700 "$W/nas-restore.sh" "$W/ssd1-stage.sh"
-          bash -n "$W/nas-restore.sh"
-          bash -n "$W/ssd1-stage.sh"
-          systemd-run --user --unit=immich-synology-restore-v2 --setenv=HOME="$HOME" --property=Nice=19 --property=RemainAfterExit=yes --property="StandardOutput=append:$W/nas-service.log" --property=StandardError=inherit /bin/bash "$W/nas-restore.sh"
-          systemd-run --user --unit=immich-ssd1-stage-v2 --setenv=HOME="$HOME" --property=Nice=19 --property=RemainAfterExit=yes --property="StandardOutput=append:$W/ssd1-service.log" --property=StandardError=inherit /bin/bash "$W/ssd1-stage.sh"
-          sleep 3
-          systemctl --user show immich-synology-restore-v2 immich-ssd1-stage-v2 -p Id -p ActiveState -p SubState -p Result -p MainPID
-          for l in "$W/nas-restore.log" "$W/ssd1-restore.log" "$W/nas-service.log" "$W/ssd1-service.log"; do if test -f "$l"; then tail -c 500 "$l"; echo; fi; done
