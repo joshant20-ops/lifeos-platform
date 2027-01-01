@@ -12,29 +12,52 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Read-only scan scope, existing inventory and guest share access
+      - name: Classify prior homes inventory and mount shared photo source read-only
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
-          W="$HOME/.local/state/ssd4-recovery"
-          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          systemctl --user show immich-synology-media-v3 -p SubState -p Result -p MainPID
-          tr '\r' '\n' < "$W/nas-restore-media.log" | grep -E 'MEDIA_|[0-9]+%|rsync error|FAILED_LINE' | tail -2 || true
-          echo '=== Synology accessible NFS exports ==='
-          timeout 10 showmount -e 192.168.0.202 || true
-          echo '=== Existing inventory files ==='
-          sudo -n bash -c 'find /var/lib/immich-recovery -maxdepth 1 -type f \( -name "*sizes*" -o -name "*snapshot*" \) -printf "%s %TY-%Tm-%Td %TH:%TM %p\n"'
-          echo '=== Existing homes root directory list ==='
-          sudo -n ls -1 -- /mnt/synology
-          echo '=== Existing guest share access and USB devices ==='
+          echo '=== Homes media inventory (existing Dec 30 metadata, no content copied) ==='
+          sudo -n /usr/bin/python3 - <<'PY'
+          import collections, pathlib
+          ext=set("avif bmp gif heic heif jp2 j2k jfif jpeg jpg jpe insp jxl mpo png psd raw rw2 svg tif tiff webp 3gp 3gpp avi flv m4v mkv mts m2ts m2t ts mp4 insv mpg mpe mpeg mxf mov webm wmv arw cr2 cr3 dng nef nrw orf pef raf sr2 srf srw x3f 3fr erf kdc dcr mef mos mrw rwl iiq bay ciff crw".split())
+          totals=collections.defaultdict(lambda:[0,0])
+          p=pathlib.Path('/var/lib/immich-recovery/nas-sizes-v2.dat')
+          root=b'/mnt/synology/'
+          for entry in p.read_bytes().split(b'\0'):
+              if not entry: continue
+              size,path=entry.split(b'\t',1)
+              if not path.startswith(root): continue
+              rel=path[len(root):].split(b'/')
+              if len(rel)<2 or any(x.startswith(b'.') or x in (b'@eaDir',b'@tmp',b'#recycle') for x in rel): continue
+              if pathlib.PurePosixPath(path.decode('utf-8','surrogateescape')).suffix.lower().lstrip('.') not in ext: continue
+              k=rel[0].decode('utf-8','replace')
+              if k=='Joshan' and len(rel)>2 and rel[1]==b'Photos': k='Joshan/Photos (current job)'
+              totals[k][0]+=1; totals[k][1]+=int(size)
+          for k,(n,b) in sorted(totals.items(),key=lambda x:-x[1][1]):
+              print(f'{k:30} {n:9,d} files  {b/2**30:10.2f} GiB')
+          print(f"TOTAL: {sum(x[0] for x in totals.values()):,} files {sum(x[1] for x in totals.values())/2**30:.2f} GiB")
+          PY
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
           set -Eeuo pipefail
           test "$(hostname -s)" = TowerPC
-          lsblk -d -o NAME,SIZE,MODEL,SERIAL,TRAN | grep -v nbd
-          echo '=== Guest mount and maintenance hold ==='
-          qm status 101
-          qm guest exec 101 -- /bin/bash -c 'test ! -e /etc/immich-recovery/allow-start && ! systemctl is-active --quiet docker.service && echo MAINTENANCE_HOLD_ACTIVE; findmnt -M /mnt/synology -o SOURCE,TARGET,FSTYPE || true; if mountpoint -q /mnt/synology; then df -h /mnt/synology; ls -d /mnt/synology/*/ | wc -l; fi; if command -v smbclient >/dev/null && test -f /root/.smbcredentials_synology; then timeout 15 smbclient -g -L //192.168.0.202 -A /root/.smbcredentials_synology 2>/dev/null | grep "^Disk|" | cut -d"|" -f2 || true; fi'
-          echo '=== Existing local inventory filenames ==='
-          find /home/joshan -maxdepth 1 -type f \( -name 'nas-sizes*' -o -name 'nas-snapshot*' -o -name 'synology-sha1*' \) -printf '%s %p\n'
+          test "$(qm status 101)" = 'status: running'
+          result=$(qm guest exec 101 --timeout 60 -- /bin/bash -c '
+            set -Eeuo pipefail
+            test ! -e /etc/immich-recovery/allow-start
+            ! systemctl is-active --quiet docker.service
+            test -f /root/.smbcredentials_synology
+            M=/mnt/synology-photo-ro
+            mkdir -p "$M"
+            if ! mountpoint -q "$M"; then
+              mount -t cifs //192.168.0.202/photo "$M" -o ro,credentials=/root/.smbcredentials_synology,vers=3.0,sec=ntlmssp,nosuid,nodev,noexec
+            fi
+            test "$(findmnt -n -o SOURCE -M "$M")" = //192.168.0.202/photo
+            findmnt -n -o OPTIONS -M "$M" | grep -Eq "(^|,)ro(,|$)"
+            findmnt -n -o SOURCE,FSTYPE,TARGET -M "$M"
+            df -h "$M"
+            echo PHOTO_SHARE_READ_ONLY_READY
+          ')
+          printf '%s\n' "$result"
+          python3 -c 'import json,sys; j=json.load(sys.stdin); assert j.get("exitcode")==0 and "PHOTO_SHARE_READ_ONLY_READY" in j.get("out-data","")' <<< "$result"
           REMOTE
