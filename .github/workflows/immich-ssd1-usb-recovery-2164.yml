@@ -12,7 +12,7 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Install local-only Immich account recovery helper on TowerPC
+      - name: Rehearse password prompt handling with synthetic credentials only
         shell: bash
         run: |
           set -eu
@@ -20,110 +20,19 @@ jobs:
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
           set -eu
           test "$(hostname -s)" = TowerPC
-          test "$(qm status 101)" = 'status: running'
-          W=/usr/local/sbin
-          install -d -m 755 "$W"
-          test ! -e "$W/immich-account-recovery"
-          cat > "$W/immich-account-recovery" <<'PY'
-          #!/usr/bin/python3
-          import getpass, json, os, re, subprocess, sys
-          if os.geteuid()!=0 or os.uname().nodename.split('.')[0]!='TowerPC':
-              sys.exit('Run with sudo on TowerPC only.')
-          # QGA output goes only to the local caller; never print password or CLI transcript.
-          def guest(args, data=None, timeout=120):
-              cmd=['qm','guest','exec','101','--timeout',str(timeout)]
-              if data is not None:cmd+=['--pass-stdin','1']
-              r=subprocess.run(cmd+['--']+args,input=data,capture_output=True,text=True,timeout=timeout+15)
-              if r.returncode:
-                  sys.exit('Guest command failed; contact administrator.')
-              try:j=json.loads(r.stdout)
-              except Exception:sys.exit('Could not read guest command result.')
-              if j.get('exitcode')!=0:
-                  sys.exit('Guest command failed or timed out; check before retrying.')
-              return j.get('out-data','')
-          if guest(['/bin/hostname','-s']).strip()!='ImmichDebian12VM':
-              sys.exit('Wrong VM identity, stopping.')
-          if not sys.stdin.isatty() or not sys.stdout.isatty():
-              sys.exit('Use a local interactive SSH terminal.')
-          out=guest(['/usr/bin/docker','exec','immich_server','immich-admin','list-users'])
-          emails=re.findall(r"\bemail:\s*['\"]([^'\"]+)['\"]",out)
-          if len(emails)!=1 or len(re.findall(r'\bisAdmin:\s*true',out))!=1:
-              sys.exit('Expected exactly one admin account; no changes made.')
-          print('Immich login email:',emails[0])
-          if input('Reset this existing administrator password? [y/N] ').strip().lower()!='y':
-              sys.exit('No change made.')
-          pw=getpass.getpass('New password (12 or more characters): ')
-          if len(pw)<12 or any(ord(c)<32 or ord(c)>126 for c in pw):
-              sys.exit('Use at least 12 printable ASCII characters; no change made.')
-          if pw!=getpass.getpass('Confirm password: '):
-              sys.exit('Passwords differ; no change made.')
-          # Pass the secret through QGA stdin, never argv, shell history or persistent files.
-          agent=r'''
-          import os,sys,pty,select,re,time,signal
-          secret=sys.stdin.buffer.read()
-          if len(secret)<12 or any(c<32 or c>126 for c in secret):sys.exit(2)
-          if os.uname().nodename.split('.')[0]!='ImmichDebian12VM':sys.exit(3)
-          pid,fd=pty.fork()
-          if pid==0:
-              os.execv('/usr/bin/docker',['docker','exec','-it','immich_server','immich-admin','reset-admin-password'])
-          data=b''
-          password_sent=False
-          sessions_answered=False
-          success=False
-          deadline=time.monotonic()+105
-          status=None
-          try:
-              while time.monotonic()<deadline:
-                  ready,_,_=select.select([fd],[],[],0.5)
-                  if ready:
-                      try:chunk=os.read(fd,65536)
-                      except OSError:break
-                      if not chunk:break
-                      data=(data+chunk)[-65536:]
-                      plain=re.sub(rb'\x1b\[[0-?]*[ -/]*[@-~]',b'',data).lower()
-                      if not password_sent and b'please choose a new password' in plain:
-                          os.write(fd,secret+b'\r')
-                          password_sent=True
-                          secret=b''
-                          data=b''
-                      if password_sent and not sessions_answered and b'invalidate existing sessions' in plain:
-                          os.write(fd,b'y\r')
-                          sessions_answered=True
-                          data=b''
-                      if b'admin password has been updated' in plain or b'password has been reset' in plain:
-                          success=True
-                  got,status=os.waitpid(pid,os.WNOHANG)
-                  if got:break
-                  status=None
-          finally:
-              os.close(fd)
-              if status is None:
-                  try:os.kill(pid,signal.SIGTERM)
-                  except ProcessLookupError:pass
-                  try:_,status=os.waitpid(pid,0)
-                  except ChildProcessError:pass
-          if not (password_sent and success and status is not None and os.WIFEXITED(status) and os.WEXITSTATUS(status)==0):
-              print('RESET_RESULT_UNCONFIRMED; test login before retrying')
-              sys.exit(4)
-          print('RESET_VERIFIED')
-          '''
-          result=guest(['/usr/bin/python3','-c',agent],pw,timeout=120)
-          pw=''
-          if 'RESET_VERIFIED' not in result:
-              sys.exit('Reset was not independently confirmed. Test login before retrying.')
-          print('Password reset confirmed. Sign in using the email above and your chosen password.')
-          print('http://192.168.0.81:2283')
-          PY
-          chmod 0750 "$W/immich-account-recovery"
-          python3 -m py_compile "$W/immich-account-recovery"
           python3 - <<'PY'
-          import ast,pathlib
+          import ast,pathlib,subprocess
           p=pathlib.Path('/usr/local/sbin/immich-account-recovery')
-          tree=ast.parse(p.read_text())
-          inner=[n.value.value for n in ast.walk(tree) if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='agent' for t in n.targets) and isinstance(n.value,ast.Constant)]
-          assert len(inner)==1
-          ast.parse(inner[0])
-          print('HELPER_AND_GUEST_CODE_SYNTAX_VALID')
+          code=p.read_text()
+          a=ast.parse(code)
+          inner=next(n.value.value for n in ast.walk(a) if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='agent' for t in n.targets))
+          inner=inner.replace("if os.uname().nodename.split('.')[0]!='ImmichDebian12VM':sys.exit(3)","assert os.uname().nodename.split('.')[0]=='TowerPC'")
+          mock="import sys; print('Please choose a new password (optional)',flush=True); p=input(); assert p=='synthetic-test-credential'; print('Invalidate existing sessions?',flush=True); assert input()=='y'; print('The admin password has been updated.',flush=True)"
+          inner=inner.replace("os.execv('/usr/bin/docker',['docker','exec','-it','immich_server','immich-admin','reset-admin-password'])","os.execv('/usr/bin/python3',['python3','-c',"+repr(mock)+"])")
+          assert "os.execv('/usr/bin/docker'" not in inner
+          r=subprocess.run(['/usr/bin/python3','-c',inner],input=b'synthetic-test-credential',capture_output=True,timeout=15)
+          assert r.returncode==0 and r.stdout.strip()==b'RESET_VERIFIED',(r.returncode,r.stdout,r.stderr)
+          assert b'synthetic-test-credential' not in r.stdout+r.stderr
+          print('SYNTHETIC_PASSWORD_PROMPT_AND_REDACTION_TEST_PASSED')
           PY
-          stat -c 'HELPER_INSTALLED: %n permissions=%a' "$W/immich-account-recovery"
           REMOTE
