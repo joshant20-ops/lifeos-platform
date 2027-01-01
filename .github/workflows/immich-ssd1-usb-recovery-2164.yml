@@ -1,4 +1,4 @@
-name: Start resumable Immich recovery-source copies (#2164)
+name: Schedule bounded Immich native image prefetch (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -10,40 +10,53 @@ concurrency:
 jobs:
   launch:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 6
+    timeout-minutes: 3
     steps:
-      - name: Restore existing service temporarily while external registry is throttled
+      - name: Schedule a single delayed attempt to fetch exact missing GHCR images
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
           W="$HOME/.local/state/ssd4-recovery"
+          test -d "$W"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          systemctl --user is-system-running || true
+          test -S "$XDG_RUNTIME_DIR/bus"
+          test "$(loginctl show-user "$(id -u)" -p Linger --value)" = yes
+          curl -fsS --max-time 10 http://192.168.0.81:2283/api/server/ping
+          echo
+          umask 077
+          cat > "$W/native-image-retry-2164.sh" <<'RETRY'
+          #!/bin/bash
+          set -Eeuo pipefail
+          W="$HOME/.local/state/ssd4-recovery"
+          echo "PREFETCH_STARTED $(date -Is)"
+          curl -fsS --max-time 8 http://192.168.0.81:2283/api/server/ping
+          echo
           ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'bash -s' <<'NAS'
           set -Eeuo pipefail
-          midclt call app.query | python3 -c 'import json,sys; j=json.load(sys.stdin); assert not j; print("NO_NATIVE_APP_RUNNING")'
-          midclt call core.get_methods | python3 -c 'import json,sys; j=json.load(sys.stdin); print("PULL_SCHEMA",j["app.image.pull"]["accepts"])'
+          midclt call app.query | python3 -c 'import json,sys; assert not any(x.get("name")=="immich" for x in json.load(sys.stdin)), "Native app already exists"'
+          if ! test "$(awk '/MemAvailable:/{print $2}' /proc/meminfo)" -ge 1572864; then
+            echo "PREFETCH_DEFERRED: TrueNAS memory safety threshold not met"
+            exit 75
+          fi
+          for image in \
+            'ghcr.io/immich-app/immich-server:v4.0.1@sha256:f77527b0defb6cb2a031913d654664096258383d80888cae77c15661b9593907' \
+            'ghcr.io/immich-app/postgres:18-vectorchord1.5.0@sha256:144a8b17a1ad69b10086b64d5a5a76d360faf40d371f1d9818089329dfa9a122'
+          do
+            echo "PREFETCH_IMAGE $image"
+            payload=$(python3 -c 'import json,sys; print(json.dumps({"image":sys.argv[1]}))' "$image")
+            midclt call -job app.image.pull "$payload"
+          done
+          echo PREFETCH_BOTH_PULLS_SUCCEEDED
           NAS
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
-          set -Eeuo pipefail
-          test "$(hostname -s)" = TowerPC
-          test "$(qm status 101)" = 'status: stopped'
-          test "$(qm status 100)" = 'status: running'
-          test "$(qm config 100 | awk '/^balloon:/{print $2}')" = 10240
-          P=$(findmnt -rn -t nfs,nfs4 -o SOURCE,TARGET | awk '$1=="192.168.0.205:/mnt/MediaPool4TB/Immich" || $1=="truenas.lan:/mnt/MediaPool4TB/Immich" {print $2; exit}')
-          test -n "$P"
-          printf '%s  %s\n' 82f9756c9c82a35903a48820ef21612270d9332060c9f5700dc7674a27bf6008 "$P/.native-migration-2164/20270101T215635Z/immich-v2.3.1.dump" | sha256sum -c -
-          qm set 100 --balloon 4096
-          for i in $(seq 1 30); do
-              if test "$(awk '/MemAvailable:/{print $2}' /proc/meminfo)" -gt 8388608; then break; fi
-              sleep 3
-          done
-          test "$(awk '/MemAvailable:/{print $2}' /proc/meminfo)" -gt 8388608
-          qm start 101
-          test "$(qm status 101)" = 'status: running'
-          echo ROLLBACK_VM101_STARTED
-          REMOTE
-          for i in $(seq 1 36); do
-              if curl -fsS --max-time 3 http://192.168.0.81:2283/api/server/ping; then echo; echo ROLLBACK_API_HEALTHY; exit 0; fi
-              sleep 5
-          done
-          echo ROLLBACK_API_NOT_READY; exit 1
+          curl -fsS --max-time 8 http://192.168.0.81:2283/api/server/ping
+          echo
+          echo "PREFETCH_COMPLETE $(date -Is)"
+          RETRY
+          chmod 700 "$W/native-image-retry-2164.sh"
+          bash -n "$W/native-image-retry-2164.sh"
+          systemd-run --user --unit=immich-native-image-retry-2164 --on-active=1h --timer-property=AccuracySec=1min --property=Type=oneshot --property=TimeoutStartSec=30min --property=RemainAfterExit=yes --property=Nice=15 "$W/native-image-retry-2164.sh"
+          systemctl --user list-timers immich-native-image-retry-2164.timer --no-pager
+          systemctl --user show immich-native-image-retry-2164.timer -p ActiveState -p NextElapseUSecMonotonic
