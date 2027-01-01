@@ -24,7 +24,9 @@ jobs:
           systemctl --user show immich-synology-homes-v4 immich-synology-shared-queue -p Id -p SubState -p Result
           if test "$(systemctl --user show immich-synology-homes-v4 -p SubState --value)" = running; then
               # Only pause the established home queue during Arpana's turn; stop its dependent waiter first.
-              grep -a '^HOME_MEDIA_COPY_STARTED ' "$W/homes-media-restore.log" | tail -1 | grep -q '^HOME_MEDIA_COPY_STARTED Arpana '
+              grep -a '^HOME_MEDIA_COPY_STARTED ' "$W/homes-media-restore.log" | tail -1 | grep -Eq '^HOME_MEDIA_COPY_STARTED (Arpana|Bharat) '
+              grep -a -q '^HOME_MEDIA_CHECKSUM_VERIFIED Bharat ' "$W/homes-media-restore.log"
+              ! grep -a -q '^HOME_MEDIA_CHECKSUM_VERIFIED Arpana ' "$W/homes-media-restore.log"
               ! grep -a -q '^HOME_JOBS_STOPPED ' "$W/shared-photo-queue.log"
               systemctl --user stop immich-synology-shared-queue
               systemctl --user stop immich-synology-homes-v4
