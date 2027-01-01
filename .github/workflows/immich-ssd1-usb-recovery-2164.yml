@@ -12,30 +12,174 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Identify connected SSD4 without writing or mounting it
+      - name: Lock SSD4 read-only and start local SHA256 backup index with progress
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
           set -Eeuo pipefail
+          umask 077
           test "$(hostname -s)" = TowerPC
-          echo "=== DISKS ==="
-          lsblk -e7 -o NAME,SIZE,RO,TYPE,MODEL,SERIAL,TRAN,FSTYPE,UUID,MOUNTPOINTS
-          echo "=== USB IDENTITIES ==="
-          while read -r dev tran; do
-            if test "$tran" = usb; then
-              echo "$dev"
-              timeout 12 smartctl -d sat -i "$dev" 2>/dev/null | grep -E 'Device Model:|Model Family:|Serial Number:|User Capacity:|SMART support is:' || true
-            fi
-          done < <(lsblk -dpno NAME,TRAN)
-          echo "=== EXPECTED UUID ==="
-          ls -l /dev/disk/by-uuid/1623b3a5-ce5c-4540-ae44-a7b7f66ad754 2>/dev/null || true
-          echo "=== RECOVERY DEVICE / MOUNTS ==="
-          lsblk -o NAME,RO,SIZE,MOUNTPOINTS /dev/nbd0 2>/dev/null || true
-          findmnt -rn -o SOURCE,TARGET | grep -E 'ssd4|immich-backup' || true
-          echo "=== ACTIVE VMS ==="
-          qm status 100
-          qm status 101
+          UUID=1623b3a5-ce5c-4540-ae44-a7b7f66ad754
+          P=$(readlink -e "/dev/disk/by-uuid/$UUID")
+          test -b "$P"
+          D="/dev/$(lsblk -dn -o PKNAME "$P" | xargs)"
+          test -b "$D"
+          test "$(lsblk -dn -o SERIAL "$D" | xargs)" = 9P50427000681
+          test "$(lsblk -dn -o MODEL "$D" | xargs)" = P3-2TB
+          test "$(blockdev --getsize64 "$D")" = 2048408248320
+          test "$(blockdev --getsize64 "$P")" = 2048407149568
+          test "$(lsblk -dn -o START "$P" | xargs)" = 256
+          test "$(blkid -s UUID -o value "$P")" = "$UUID"
+          test "$(blkid -s TYPE -o value "$P")" = ext4
+          test "$(lsblk -dn -o PTUUID "$D" | xargs)" = 49cfa2b7
+          test -z "$(lsblk -nr -o MOUNTPOINTS "$D" | tr -d '[:space:]')"
+          test "$(systemctl show immich-ssd4-backup-index -p MainPID --value)" = 0
+          M=/mnt/ssd4-backup-ro
+          W=/var/lib/immich-recovery/ssd4-backup-index
+          mkdir -p "$M"
+          ! mountpoint -q "$M"
+          blockdev --setro "$D"
+          blockdev --setro "$P"
+          test "$(blockdev --getro "$D")" = 1
+          test "$(blockdev --getro "$P")" = 1
+          mount -t ext4 -o ro,noload,nosuid,nodev,noexec "$P" "$M"
+          test "$(findmnt -n -o SOURCE -M "$M")" = "$P"
+          findmnt -n -o OPTIONS -M "$M" | grep -Eq '(^|,)ro(,|$)'
+          findmnt -n -o OPTIONS -M "$M" | grep -Eq '(^|,)(norecovery|noload)(,|$)'
+          test -d "$M/Tailor_1/homes"
+          test -d "$M/Tailor_1/photo"
+          lsblk -o NAME,RO,SIZE,FSTYPE,MOUNTPOINTS "$D"
+          findmnt -n -o SOURCE,TARGET,OPTIONS -M "$M"
+          install -d -m 0700 "$W"
+          test "$(df -B1 --output=avail "$W" | tail -1)" -gt 1073741824
+          cat > "$W/index.py" <<'PY'
+          #!/usr/bin/env python3
+          import hashlib, os, pathlib, sqlite3, stat, subprocess, time
+          M=b"/mnt/ssd4-backup-ro"
+          W=pathlib.Path("/var/lib/immich-recovery/ssd4-backup-index")
+          UUID="1623b3a5-ce5c-4540-ae44-a7b7f66ad754"
+          media=set(b'avif bmp gif heic heif jp2 j2k jfif jpeg jpg jpe insp jxl mpo png psd raw rw2 svg tif tiff webp 3gp 3gpp avi flv m4v mkv mts m2ts m2t ts mp4 insv mpg mpe mpeg mxf mov webm wmv arw cr2 cr3 dng nef nrw orf pef raf sr2 srf srw x3f 3fr erf kdc dcr mef mos mrw rwl iiq bay ciff crw'.split())
+          docs=set(b'pdf doc docx docm dot dotx dotm odt rtf txt xls xlsx xlsm xlsb ods csv tsv ppt pptx pptm odp pages numbers key epub djvu xps one msg eml html htm md tex wps wpd pub vsd vsdx mpp oxps ps eps ai dwg dxf json xml'.split())
+          document_dirs={b'documents',b'document',b'paperwork',b'passports',b'land registry',b'houses',b'system reports'}
+          def command(*args):
+              return subprocess.check_output(args,text=True,timeout=10).strip()
+          def guard():
+              part=os.path.realpath("/dev/disk/by-uuid/"+UUID)
+              parent="/dev/"+command("lsblk","-dn","-o","PKNAME",part)
+              assert command("lsblk","-dn","-o","SERIAL",parent)=="9P50427000681"
+              assert command("blockdev","--getsize64",parent)=="2048408248320"
+              assert command("blockdev","--getro",parent)=="1" and command("blockdev","--getro",part)=="1"
+              assert command("findmnt","-n","-o","SOURCE","-M",os.fsdecode(M))==part
+              opts=command("findmnt","-n","-o","OPTIONS","-M",os.fsdecode(M)).split(",")
+              assert "ro" in opts and ("norecovery" in opts or "noload" in opts)
+          def show(lines):
+              p=W/"progress.tmp"
+              p.write_text("\n".join(lines)+"\n")
+              os.replace(p,W/"progress.txt")
+          def dt(x):
+              if x is None:return "calculating"
+              m=int(x/60+0.5);return f"{m//60}h {m%60:02d}m"
+          guard()
+          c=sqlite3.connect(W/"backup-sha256.sqlite")
+          c.execute("PRAGMA journal_mode=WAL")
+          c.execute("PRAGMA synchronous=FULL")
+          c.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+          c.execute("CREATE TABLE IF NOT EXISTS files (path BLOB PRIMARY KEY, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, sha256 BLOB, status TEXT NOT NULL DEFAULT 'PENDING')")
+          identity=UUID+":9P50427000681:media-clean-v1"
+          old=c.execute("SELECT v FROM meta WHERE k='identity'").fetchone()
+          if old is not None:assert old[0]==identity
+          c.execute("INSERT OR IGNORE INTO meta VALUES ('identity',?)",(identity,))
+          c.commit()
+          if not c.execute("SELECT 1 FROM meta WHERE k='scan_complete'").fetchone():
+              c.execute("DELETE FROM files");c.commit()
+              n=total=errors=mixed=0
+              started=time.monotonic();last=0
+              def err(e):
+                  global errors
+                  errors+=1
+              def scanprogress():
+                  show(["State: INVENTORY (backup read-only)",f"Eligible media indexed: {n:,}",f"Eligible media size: {total/2**30:,.2f} GiB",f"Mixed-folder media excluded: {mixed:,}",f"Inventory errors: {errors}",f"Elapsed: {dt(time.monotonic()-started)}","ETA: available after inventory"])
+              scanprogress()
+              for root in (M+b"/Tailor_1/photo",M+b"/Tailor_1/homes/Joshan",M+b"/Tailor_1/homes/Arpana",M+b"/Tailor_1/homes/Preanka",M+b"/Tailor_1/homes/Bharat",M+b"/Tailor_1/homes/admin"):
+                  if not os.path.isdir(root) or os.path.islink(root):continue
+                  for d,dirs,files in os.walk(root,followlinks=False,onerror=err):
+                      dirs[:]=sorted(x for x in dirs if not x.startswith(b".") and x not in (b"@eaDir",b"@tmp",b"#recycle") and x.lower() not in document_dirs and not os.path.islink(os.path.join(d,x)))
+                      is_mixed=any(os.path.splitext(x)[1][1:].lower() in docs for x in files if not x.startswith(b"."))
+                      for x in sorted(files):
+                          if x.startswith(b".") or os.path.splitext(x)[1][1:].lower() not in media:continue
+                          p=os.path.join(d,x)
+                          try:
+                              s=os.stat(p,follow_symlinks=False)
+                              if not stat.S_ISREG(s.st_mode):continue
+                              if is_mixed:mixed+=1;continue
+                              c.execute("INSERT INTO files(path,size,mtime_ns) VALUES (?,?,?)",(os.path.relpath(p,M),s.st_size,s.st_mtime_ns))
+                              n+=1;total+=s.st_size
+                          except OSError:errors+=1
+                          if time.monotonic()-last>=5:
+                              c.commit();scanprogress();last=time.monotonic()
+                      if errors>=10:raise RuntimeError("Repeated backup inventory read errors")
+              c.execute("INSERT INTO meta VALUES ('scan_complete',?)",(str(errors),))
+              c.execute("INSERT OR REPLACE INTO meta VALUES ('excluded_mixed',?)",(str(mixed),))
+              c.commit();scanprogress()
+          guard()
+          c.execute("CREATE INDEX IF NOT EXISTS files_digest ON files(sha256,size)")
+          c.commit()
+          n,total=c.execute("SELECT count(*),coalesce(sum(size),0) FROM files").fetchone()
+          done,donebytes=c.execute("SELECT count(*),coalesce(sum(size),0) FROM files WHERE status!='PENDING'").fetchone()
+          good,goodbytes=c.execute("SELECT count(*),coalesce(sum(size),0) FROM files WHERE status='OK'").fetchone()
+          errors=c.execute("SELECT count(*) FROM files WHERE status='ERROR'").fetchone()[0]
+          scanerrors=int(c.execute("SELECT v FROM meta WHERE k='scan_complete'").fetchone()[0])
+          start=time.monotonic();last=0;guard_at=start;base=donebytes;read_bytes=0
+          def hashprogress(inflight=0,state="HASHING"):
+              now=time.monotonic();elapsed=max(now-start,.01)
+              checked=donebytes+inflight
+              speed=(read_bytes+inflight)/elapsed
+              pct=100*checked/max(total,1)
+              bar="#"*min(40,int(pct/2.5))
+              show([f"State: {state} (backup read-only)",f"[{bar:<40}] {pct:5.1f}%",f"Files checked: {done:,}/{n:,}",f"Data checked: {checked/2**30:,.2f}/{total/2**30:,.2f} GiB",f"Verified backup files: {good:,} / {goodbytes/2**30:,.2f} GiB",f"Speed: {speed/2**20:.2f} MiB/s",f"ETA: {dt((total-checked)/speed if speed>0 else None)}",f"Inventory/read errors: {scanerrors}/{errors}","Synology deletion: DISABLED until independent Immich verification"])
+          hashprogress()
+          while True:
+              batch=c.execute("SELECT path,size,mtime_ns FROM files WHERE status='PENDING' LIMIT 128").fetchall()
+              if not batch:break
+              for path,size,mtime in batch:
+                  h=hashlib.sha256();nr=0
+                  try:
+                      if time.monotonic()-guard_at>=30:guard();guard_at=time.monotonic()
+                      fd=os.open(os.path.join(M,path),os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
+                      with os.fdopen(fd,"rb") as f:
+                          a=os.fstat(f.fileno())
+                          if not stat.S_ISREG(a.st_mode) or (a.st_size,a.st_mtime_ns)!=(size,mtime):raise OSError("Changed backup file")
+                          while True:
+                              block=f.read(4*1024*1024)
+                              if not block:break
+                              h.update(block);nr+=len(block)
+                              if time.monotonic()-last>=5:
+                                  hashprogress(nr);last=time.monotonic()
+                          z=os.fstat(f.fileno())
+                          if nr!=size or (z.st_size,z.st_mtime_ns,z.st_ctime_ns)!=(a.st_size,a.st_mtime_ns,a.st_ctime_ns):raise OSError("Backup size or timestamp changed")
+                      c.execute("UPDATE files SET sha256=?,status='OK' WHERE path=?",(h.digest(),path))
+                      good+=1;goodbytes+=size
+                  except OSError:
+                      c.execute("UPDATE files SET status='ERROR',sha256=NULL WHERE path=?",(path,))
+                      errors+=1
+                  read_bytes+=nr;done+=1;donebytes+=size
+                  if errors>=10:
+                      c.commit();hashprogress(state="STOPPED: repeated read errors");raise RuntimeError("Repeated backup data read errors")
+              c.commit();hashprogress()
+          guard()
+          c.execute("INSERT OR REPLACE INTO meta VALUES ('hash_complete',?)",(str(int(time.time())),))
+          c.commit()
+          c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+          hashprogress(state="COMPLETE" if not (errors or scanerrors) else "COMPLETE WITH ERRORS")
+          print(f"BACKUP_HASH_INDEX_COMPLETE files={good} bytes={goodbytes} errors={errors} scan_errors={scanerrors}")
+          PY
+          chmod 700 "$W/index.py"
+          python3 -m py_compile "$W/index.py"
+          systemd-run --unit=immich-ssd4-backup-index --property=Nice=10 --property=IOSchedulingClass=idle --property=CPUQuota=100% --property=RemainAfterExit=yes /usr/bin/python3 "$W/index.py"
+          sleep 2
+          systemctl show immich-ssd4-backup-index -p MainPID -p SubState -p Result
+          cat "$W/progress.txt"
           REMOTE
           
