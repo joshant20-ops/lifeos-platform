@@ -12,38 +12,37 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Add live offline SSD4 verification to Pi5 progress monitor
+      - name: Check NAS-local checksum capability and faster local backup restore path
         shell: bash
         run: |
           set -Eeuo pipefail
-          umask 077
           test "$(hostname -s)" = Docker
           W="$HOME/.local/state/ssd4-recovery"
-          test -s "$W/immich-transfer-status.py"
-          if ! grep -q '^# SSD4 backup panel' "$W/immich-transfer-status.py"; then
-            cat >> "$W/immich-transfer-status.py" <<'PY'
-          # SSD4 backup panel
-          print("\n===== 2TB OFFLINE BACKUP VERIFICATION =====")
-          try:
-              cmd="sudo -n systemctl show immich-ssd4-backup-index -p SubState -p Result; sudo -n cat /var/lib/immich-recovery/ssd4-backup-index/progress.txt"
-              v=subprocess.run(["ssh","-T","-o","BatchMode=yes","-o","StrictHostKeyChecking=yes","-o","ConnectTimeout=5","joshan@TowerPC.Tailor",cmd],capture_output=True,text=True,timeout=10,check=True)
-              print(v.stdout.strip())
-          except (OSError,subprocess.SubprocessError):
-              print("Tower backup progress unavailable; no conclusion about its state.")
-          PY
-          fi
-          python3 -m py_compile "$W/immich-transfer-status.py"
+          echo "===== TRANSFER AND LOCAL SSD HASH ====="
           python3 "$W/immich-transfer-status.py"
-          echo "===== READ-ONLY BACKUP HEALTH ====="
+          echo "===== SYNOLOGY LOCAL HASH CAPABILITY ====="
+          if timeout 4 bash -c 'echo >/dev/tcp/192.168.0.202/22' >/dev/null 2>&1; then
+            echo SYNOLOGY_SSH_PORT_OPEN
+            if ssh-keygen -F 192.168.0.202 >/dev/null 2>&1; then
+              echo SYNOLOGY_HOST_KEY_ALREADY_TRUSTED
+              ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 192.168.0.202 'id -un; command -v sha256sum; command -v python3 || true; test -d /volume1/homes && echo HOMES_PATH_PRESENT; test -d /volume1/photo && echo PHOTO_PATH_PRESENT' || echo EXISTING_KEY_ACCESS_UNAVAILABLE
+            else
+              echo SYNOLOGY_HOST_KEY_NOT_PINNED
+            fi
+          else
+            echo SYNOLOGY_SSH_PORT_UNAVAILABLE
+          fi
+          echo "===== TOWER LOCAL COPY PATH ====="
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
           set -Eeuo pipefail
+          test "$(hostname -s)" = TowerPC
           P=$(readlink -e /dev/disk/by-uuid/1623b3a5-ce5c-4540-ae44-a7b7f66ad754)
           D="/dev/$(lsblk -dn -o PKNAME "$P" | xargs)"
           test "$(lsblk -dn -o SERIAL "$D" | xargs)" = 9P50427000681
-          test "$(blockdev --getro "$D")" = 1
           test "$(blockdev --getro "$P")" = 1
+          test "$(blockdev --getro "$D")" = 1
           findmnt -n -o SOURCE,TARGET,OPTIONS -M /mnt/ssd4-backup-ro
-          systemctl show immich-ssd4-backup-index -p SubState -p Result -p MainPID
-          journalctl -u immich-ssd4-backup-index -n 4 --no-pager
+          findmnt -n -o SOURCE,TARGET,OPTIONS -M /home/joshan/.local/state/ssd4-recovery/new-nfs
+          cat /var/lib/immich-recovery/ssd4-backup-index/progress.txt
           REMOTE
           
