@@ -12,86 +12,51 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Prepare verified recovered media and offline database rollback copy
+      - name: Inspect isolated database audit feasibility and managed restore progress
         shell: bash
         run: |
-          set -Eeuo pipefail
+          set -eu
           test "$(hostname -s)" = Docker
-          W="$HOME/.local/state/ssd4-recovery"
-          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          test "$(systemctl --user show immich-synology-homes-v4 -p MainPID --value)" = 0
-          test "$(systemctl --user show immich-synology-shared-queue -p MainPID --value)" = 0
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
           set -eu
           script=$(cat <<'GUEST'
-          set -Eeuo pipefail
-          test "$(hostname -s)" = ImmichDebian12VM
+          set -eu
           test "$(systemctl is-active docker)" = inactive
-          test ! -e /etc/immich-recovery/allow-start
-          test "$(findmnt -n -t nfs4 -o SOURCE -M /mnt/immich)" = 'truenas.lan:/mnt/MediaPool4TB/Immich'
-          W=/var/lib/immich-recovery
-          install -d -m 0700 "$W"
-          echo "=== Recovered media structure (counts only) ==="
-          python3 - <<'PY'
-          import os,collections,stat
-          root='/mnt/immich/recovery-ssd1/library'
-          assert os.path.isdir(root) and os.path.realpath(root)==root
-          c=collections.Counter();b=collections.Counter()
-          for d,dirs,files in os.walk(root,followlinks=False):
-              for name in files:
-                  p=os.path.join(d,name);s=os.lstat(p)
-                  assert stat.S_ISREG(s.st_mode)
-                  k=os.path.relpath(p,root).split('/')[0] if d!=root else '(root files)'
-                  c[k]+=1;b[k]+=s.st_size
-          print([(k,c[k],b[k]) for k in c])
-          assert sum(c.values())>0
-          PY
-          echo "=== Offline PostgreSQL backup ==="
-          test -d /opt/immich/postgres
-          test "$(cat /opt/immich/postgres/PG_VERSION)" = 14
-          test -z "$(pgrep -x postgres || true)"
-          test "$(df -PB1 /opt/immich | awk 'NR==2{print $4}')" -gt 2147483648
-          command -v rsync
-          if ! test -d "$W/postgres-before-start"; then
-              test ! -e "$W/postgres-before-start.partial"
-              mkdir -m 0700 "$W/postgres-before-start.partial"
-              rsync -aHAX --numeric-ids /opt/immich/postgres/ "$W/postgres-before-start.partial/"
-              test -z "$(rsync -aHAXcn --numeric-ids --itemize-changes /opt/immich/postgres/ "$W/postgres-before-start.partial/")"
-              sync
-              mv "$W/postgres-before-start.partial" "$W/postgres-before-start"
-          fi
-          test -z "$(rsync -aHAXcn --numeric-ids --itemize-changes /opt/immich/postgres/ "$W/postgres-before-start/")"
-          echo POSTGRES_OFFLINE_COPY_VERIFIED
-          echo "=== Prepare original managed-media restore ==="
-          install -d -m 0750 /mnt/immich/library
-          test "$(realpath /mnt/immich/library)" = /mnt/immich/library
-          cat > "$W/prepare-managed-media.sh" <<'SH'
-          #!/bin/bash
-          set -Eeuo pipefail
-          umask 027
-          W=/var/lib/immich-recovery
-          exec >>"$W/managed-media-restore.log" 2>&1
-          test "$(hostname -s)" = ImmichDebian12VM
-          test "$(systemctl is-active docker)" = inactive
-          test ! -e /etc/immich-recovery/allow-start
-          test "$(findmnt -n -t nfs4 -o SOURCE -M /mnt/immich)" = 'truenas.lan:/mnt/MediaPool4TB/Immich'
-          src=/mnt/immich/recovery-ssd1/library/
-          dst=/mnt/immich/library/
-          test -d "$src" && test -d "$dst"
-          test "$(realpath "$dst")" = /mnt/immich/library
-          rsync -rt --ignore-existing --no-links --no-devices --no-specials --partial-dir=.immich-managed-partial --info=progress2,stats2 "$src" "$dst"
-          test "$(findmnt -n -t nfs4 -o SOURCE -M /mnt/immich)" = 'truenas.lan:/mnt/MediaPool4TB/Immich'
-          rsync -rcn --no-links --no-devices --no-specials --out-format='%i' "$src" "$dst" >"$W/managed-media-verify.txt"
-          test ! -s "$W/managed-media-verify.txt"
-          echo MANAGED_MEDIA_VERIFIED
-          SH
-          chmod 700 "$W/prepare-managed-media.sh"
-          bash -n "$W/prepare-managed-media.sh"
-          systemd-run --unit=immich-managed-media-restore --property=Nice=15 --property=RemainAfterExit=yes /bin/bash "$W/prepare-managed-media.sh"
-          sleep 2
           systemctl show immich-managed-media-restore -p SubState -p Result
+          tail -c 600 /var/lib/immich-recovery/managed-media-restore.log
+          echo
+          python3 - <<'PY'
+          import json,pathlib,os
+          root=pathlib.Path('/var/lib/docker')
+          for p in (root/'containers').glob('*/config.v2.json'):
+              j=json.loads(p.read_text())
+              if j['Name']!='/immich_postgres':continue
+              print('DB user:',j.get('Config',{}).get('User'))
+              path=root/'image/overlay2/layerdb/mounts'/p.parent.name
+              print('Mount metadata present:',path.is_dir())
+              if path.is_dir():
+                  mid=(path/'mount-id').read_text().strip(); ov=root/'overlay2'/mid
+                  print('Overlay structure:',(ov/'diff').is_dir(),(ov/'lower').is_file(),(ov/'work').is_dir())
+                  dirs=[ov/'diff']+[root/'overlay2'/x for x in (ov/'lower').read_text().strip().split(':')]
+                  print('Layer count:',len(dirs))
+                  for rel in ['usr/local/bin/postgres','usr/lib/postgresql/14/bin/postgres','usr/lib/postgresql/14/bin/pg_ctl','usr/bin/psql','etc/passwd']:
+                      exists=any((x/rel).exists() for x in dirs)
+                      print(rel,exists)
+                      if rel=='etc/passwd':
+                          for x in dirs:
+                              if (x/rel).is_file():
+                                  print('postgres uid/gid:',[l.split(':')[2:4] for l in (x/rel).read_text().splitlines() if l.startswith('postgres:')]);break
+          PY
+          echo "=== containerd ==="
+          systemctl is-active containerd || true
+          ctr namespaces ls -q 2>/dev/null || true
+          ctr -n moby images ls -q 2>/dev/null | head -10 || true
+          echo "=== isolated mount tools ==="
+          command -v unshare chroot mount
+          echo "=== guest disk ==="
+          df -h /
           GUEST
           )
-          result=$(qm guest exec 101 --timeout 100 -- /bin/bash -c "$script")
+          result=$(qm guest exec 101 --timeout 60 -- /bin/bash -c "$script")
           printf '%s\n' "$result" | python3 -c 'import json,sys; j=json.load(sys.stdin); print(j.get("out-data","")); print(j.get("err-data","")); assert j.get("exitcode")==0'
           REMOTE
