@@ -12,27 +12,44 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Rehearse password prompt handling with synthetic credentials only
+      - name: Inspect live Immich preview records and storage without changing data
         shell: bash
         run: |
           set -eu
           test "$(hostname -s)" = Docker
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
           set -eu
-          test "$(hostname -s)" = TowerPC
+          script=$(cat <<'GUEST'
+          set -Eeuo pipefail
+          test "$(hostname -s)" = ImmichDebian12VM
+          /usr/local/sbin/immich-recovery-mount-guard
+          echo ==== CONTAINER_STATUS ====
+          docker ps --format '{{.Names}} {{.Status}}'
+          echo ==== VM_RESOURCES ====
+          nproc; free -h; df -h /mnt/immich /; 
+          echo ==== RECOVERED_GENERATED_FILES ====
+          for dir in thumbs encoded-video; do 
+              printf '%s files=' "$dir"
+              find "/mnt/immich/library/$dir" -type f ! -name .immich -printf '.' | wc -c
+          done
+          echo ==== DB_STORAGE_SCHEMA ====
           python3 - <<'PY'
-          import ast,pathlib,subprocess
-          p=pathlib.Path('/usr/local/sbin/immich-account-recovery')
-          code=p.read_text()
-          a=ast.parse(code)
-          inner=next(n.value.value for n in ast.walk(a) if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='agent' for t in n.targets))
-          inner=inner.replace("if os.uname().nodename.split('.')[0]!='ImmichDebian12VM':sys.exit(3)","assert os.uname().nodename.split('.')[0]=='TowerPC'")
-          mock="import sys; print('Please choose a new password (optional)',flush=True); p=input(); assert p=='synthetic-test-credential'; print('Invalidate existing sessions?',flush=True); assert input()=='y'; print('The admin password has been updated.',flush=True)"
-          inner=inner.replace("os.execv('/usr/bin/docker',['docker','exec','-it','immich_server','immich-admin','reset-admin-password'])","os.execv('/usr/bin/python3',['python3','-c',"+repr(mock)+"])")
-          assert "os.execv('/usr/bin/docker'" not in inner
-          r=subprocess.run(['/usr/bin/python3','-c',inner],input=b'synthetic-test-credential',capture_output=True,timeout=15)
-          assert r.returncode==0 and r.stdout.strip()==b'RESET_VERIFIED',(r.returncode,r.stdout,r.stderr)
-          assert b'synthetic-test-credential' not in r.stdout+r.stderr
-          print('SYNTHETIC_PASSWORD_PROMPT_AND_REDACTION_TEST_PASSED')
+          import subprocess
+          def query(q):
+              return subprocess.check_output(['docker','exec','-i','immich_postgres','sh','-c','psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At'],input=q.encode(),timeout=35).decode()
+          print(query("SELECT table_name,column_name,data_type FROM information_schema.columns WHERE table_schema='public' AND table_name IN ('asset','asset_file','system_metadata','asset_job_status') ORDER BY table_name,ordinal_position;"))
+          print(query("SELECT key FROM system_metadata ORDER BY key;"))
           PY
+          echo ==== RECENT_ERROR_TYPES ====
+          docker logs --since 25m immich_server 2>&1 | python3 -c 'import sys,collections,re; c=collections.Counter(); terms=["ENOENT","EACCES","EPERM","No such file","Error loading","Error generating","Error transcoding","ffmpeg","thumbnail","preview","NVENC","CUDA","libcuda","permission denied","failed"]; 
+          for l in sys.stdin:
+              for t in terms:
+                  if t.lower() in l.lower():c[t]+=1
+          print(dict(c))'
+          echo ==== GENERATED_STORAGE_WRITE_TEST ====
+          docker exec immich_server sh -c 'set -eu; id; for d in /data/thumbs /data/encoded-video; do test -d "$d"; t=$(mktemp "$d/.recovery-write-test.XXXXXXXX"); printf test > "$t"; test "$(cat "$t")" = test; rm "$t"; echo "$d writable"; done'
+          GUEST
+          )
+          result=$(qm guest exec 101 --timeout 100 -- /bin/bash -c "$script")
+          printf '%s\n' "$result" | python3 -c 'import json,sys; j=json.load(sys.stdin); print(j.get("out-data","")); print(j.get("err-data","")); assert j.get("exitcode")==0'
           REMOTE
