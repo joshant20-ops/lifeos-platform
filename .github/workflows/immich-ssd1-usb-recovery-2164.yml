@@ -12,37 +12,193 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Check NAS-local checksum capability and faster local backup restore path
+      - name: Test NAS-side exact hash matching and stage a non-deleting digest batch
         shell: bash
         run: |
           set -Eeuo pipefail
+          umask 077
           test "$(hostname -s)" = Docker
           W="$HOME/.local/state/ssd4-recovery"
-          echo "===== TRANSFER AND LOCAL SSD HASH ====="
-          python3 "$W/immich-transfer-status.py"
-          echo "===== SYNOLOGY LOCAL HASH CAPABILITY ====="
-          if timeout 4 bash -c 'echo >/dev/tcp/192.168.0.202/22' >/dev/null 2>&1; then
-            echo SYNOLOGY_SSH_PORT_OPEN
-            if ssh-keygen -F 192.168.0.202 >/dev/null 2>&1; then
-              echo SYNOLOGY_HOST_KEY_ALREADY_TRUSTED
-              ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 192.168.0.202 'id -un; command -v sha256sum; command -v python3 || true; test -d /volume1/homes && echo HOMES_PATH_PRESENT; test -d /volume1/photo && echo PHOTO_PATH_PRESENT' || echo EXISTING_KEY_ACCESS_UNAVAILABLE
-            else
-              echo SYNOLOGY_HOST_KEY_NOT_PINNED
-            fi
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          cat > "$W/nas-local-match.py" <<'PY'
+          #!/usr/bin/env python3
+          """Read NAS media and compare with read-only SSD4 digest list. NEVER removes media."""
+          import os, sys, stat, pathlib, hashlib, base64, json, time, fcntl, collections
+          os.umask(0o077)
+          work=pathlib.Path(__file__).resolve().parent
+          vol=pathlib.Path("/volume1")
+          if len(sys.argv)==3 and sys.argv[1]=="--fixture":
+              vol=pathlib.Path(sys.argv[2]).resolve()
+          elif len(sys.argv)!=1:
+              raise SystemExit("Usage: nas-local-match.py")
+          lock=open(work/"nas-local-match.lock","a")
+          fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+          manifest=work/"ssd4-digests.tsv"
+          assert manifest.is_file() and manifest.stat().st_size>0
+          media=set(b'avif bmp gif heic heif jp2 j2k jfif jpeg jpg jpe insp jxl mpo png psd raw rw2 svg tif tiff webp 3gp 3gpp avi flv m4v mkv mts m2ts m2t ts mp4 insv mpg mpe mpeg mxf mov webm wmv arw cr2 cr3 dng nef nrw orf pef raf sr2 srf srw x3f 3fr erf kdc dcr mef mos mrw rwl iiq bay ciff crw'.split())
+          docs=set(b'pdf doc docx docm dot dotx dotm odt rtf txt xls xlsx xlsm xlsb ods csv tsv ppt pptx pptm odp pages numbers key epub djvu xps one msg eml html htm md tex wps wpd pub vsd vsdx mpp oxps ps eps ai dwg dxf json xml'.split())
+          document_dirs={b'documents',b'document',b'paperwork',b'passports',b'land registry',b'houses',b'system reports'}
+          hashes=collections.defaultdict(set)
+          with manifest.open("rb") as f:
+              for line in f:
+                  size,h=line.rstrip(b"\n").split(b"\t")
+                  digest=bytes.fromhex(h.decode("ascii"))
+                  assert len(digest)==32 and int(size)>=0
+                  hashes[int(size)].add(digest)
+          assert hashes
+          scopes={n:vol/"homes"/n for n in ("Joshan","Arpana","Preanka","Bharat","admin")}
+          scopes["shared-photo"]=vol/"photo"
+          def atomic(name,lines):
+              p=work/(name+".tmp")
+              p.write_text("\n".join(lines)+"\n")
+              os.replace(p,work/name)
+          n=total=eligible=eligible_bytes=mixed=errors=0
+          jobs=[]
+          start=time.monotonic();last=0
+          def err(e):
+              global errors
+              errors+=1
+          def inv_progress():
+              atomic("nas-match-progress.txt",["State: NAS LOCAL INVENTORY (no deletion)",f"Eligible media: {eligible:,} / {eligible_bytes/2**30:.2f} GiB",f"Candidate size matches: {n:,} / {total/2**30:.2f} GiB",f"Mixed-folder media excluded: {mixed:,}",f"Inventory errors: {errors}"])
+          inv_progress()
+          for scope,root in scopes.items():
+              root=os.fsencode(root)
+              if not os.path.isdir(root) or os.path.islink(root):
+                  errors+=1
+                  continue
+              for d,dirs,files in os.walk(root,followlinks=False,onerror=err):
+                  dirs[:]=sorted(x for x in dirs if not x.startswith(b".") and x not in (b"@eaDir",b"@tmp",b"#recycle") and x.lower() not in document_dirs and not os.path.islink(os.path.join(d,x)))
+                  is_mixed=any(os.path.splitext(x)[1][1:].lower() in docs for x in files if not x.startswith(b"."))
+                  for x in sorted(files):
+                      if x.startswith(b".") or os.path.splitext(x)[1][1:].lower() not in media:continue
+                      p=os.path.join(d,x)
+                      try:
+                          s=os.stat(p,follow_symlinks=False)
+                          if not stat.S_ISREG(s.st_mode):continue
+                          if is_mixed:mixed+=1;continue
+                          eligible+=1;eligible_bytes+=s.st_size
+                          if s.st_size in hashes:
+                              rel=os.path.relpath(p,root)
+                              assert not rel.startswith(b"/") and not rel.startswith(b"../")
+                              jobs.append((scope,root,rel,s.st_size,s.st_mtime_ns,s.st_ctime_ns))
+                              n+=1;total+=s.st_size
+                      except OSError:errors+=1
+                  if time.monotonic()-last>=5:inv_progress();last=time.monotonic()
+          inv_progress()
+          seen=seenbytes=matches=matchbytes=readerrors=0
+          start=time.monotonic();last=0
+          def report(current=0,state="NAS LOCAL HASHING"):
+              p=100*(seenbytes+current)/max(total,1)
+              speed=(seenbytes+current)/max(time.monotonic()-start,.01)
+              eta=(total-seenbytes-current)/speed/60 if speed else None
+              atomic("nas-match-progress.txt",[f"State: {state} (no deletion)",f"[{'#'*min(40,int(p/2.5)):<40}] {p:5.1f}%",f"Files compared: {seen:,}/{n:,}",f"Data checked: {(seenbytes+current)/2**30:.2f}/{total/2**30:.2f} GiB",f"Exact backup matches: {matches:,} / {matchbytes/2**30:.2f} GiB",f"Speed: {speed/2**20:.2f} MiB/s",f"ETA: {eta:.1f} min" if eta is not None else "ETA: calculating",f"Inventory/read errors: {errors}/{readerrors}",f"Mixed-folder media excluded: {mixed:,}"])
+          report()
+          with (work/"nas-matches.partial").open("w") as out:
+              for scope,root,rel,size,mtime,ctime in jobs:
+                  h=hashlib.sha256();nr=0
+                  try:
+                      fd=os.open(os.path.join(root,rel),os.O_RDONLY|os.O_NOFOLLOW)
+                      with os.fdopen(fd,"rb") as f:
+                          a=os.fstat(f.fileno())
+                          if not stat.S_ISREG(a.st_mode) or (a.st_size,a.st_mtime_ns,a.st_ctime_ns)!=(size,mtime,ctime):raise OSError("Changed since inventory")
+                          while True:
+                              b=f.read(4*1024*1024)
+                              if not b:break
+                              h.update(b);nr+=len(b)
+                              if time.monotonic()-last>=5:report(nr);last=time.monotonic()
+                          z=os.fstat(f.fileno())
+                          if nr!=size or (z.st_size,z.st_mtime_ns,z.st_ctime_ns)!=(size,mtime,ctime):raise OSError("Changed during hashing")
+                      if h.digest() in hashes[size]:
+                          out.write(json.dumps({"scope":scope,"relative_b64":base64.b64encode(rel).decode("ascii"),"size":size,"sha256":h.hexdigest(),"mtime_ns":mtime,"ctime_ns":ctime},separators=(",",":"))+"\n")
+                          matches+=1;matchbytes+=size
+                  except OSError:readerrors+=1
+                  seen+=1;seenbytes+=size
+                  if time.monotonic()-last>=5:
+                      out.flush();report();last=time.monotonic()
+              out.flush();os.fsync(out.fileno())
+          os.replace(work/"nas-matches.partial",work/"nas-matches.jsonl")
+          report(state="MATCH INVENTORY COMPLETE")
+          print(f"Exact candidate matches: {matches:,}; {matchbytes/2**30:.2f} GiB; errors={errors+readerrors}; NO SOURCE FILES DELETED")
+          PY
+          chmod 700 "$W/nas-local-match.py"
+          python3 -m py_compile "$W/nas-local-match.py"
+          # Test same-size mismatch, mixed directory, excluded document subtree, and genuine duplicate.
+          T=$(mktemp -d)
+          trap 'rm -rf -- "$T"' EXIT
+          mkdir -p "$T/work" "$T/volume1/homes/Joshan/clean" "$T/volume1/homes/Joshan/mixed" "$T/volume1/homes/Joshan/Documents" "$T/volume1/photo"
+          for u in Arpana Preanka Bharat admin; do mkdir -p "$T/volume1/homes/$u"; done
+          printf abc > "$T/volume1/homes/Joshan/clean/good.JPG"
+          printf xyz > "$T/volume1/photo/different.jpg"
+          printf abc > "$T/volume1/homes/Joshan/mixed/scan.jpg"
+          printf pdf > "$T/volume1/homes/Joshan/mixed/file.pdf"
+          printf abc > "$T/volume1/homes/Joshan/Documents/scan.jpg"
+          printf '3\t%s\n' "$(printf abc | sha256sum | cut -d' ' -f1)" > "$T/work/ssd4-digests.tsv"
+          cp "$W/nas-local-match.py" "$T/work/"
+          python3 "$T/work/nas-local-match.py" --fixture "$T/volume1"
+          python3 - "$T/work/nas-matches.jsonl" <<'PY'
+          import json,sys,base64
+          m=[json.loads(x) for x in open(sys.argv[1])]
+          assert len(m)==1 and m[0]["scope"]=="Joshan" and base64.b64decode(m[0]["relative_b64"])==b"clean/good.JPG"
+          print("EXACT_MATCH_FIXTURE_PASSED")
+          PY
+          test "$(findmnt -n -t nfs4 -o SOURCE -M /mnt/synology)" = '192.168.0.202:/volume1/homes'
+          DEST=/mnt/synology/Joshan/.immich-recovery-2164
+          if sudo -n /usr/bin/test -e "$DEST"; then
+            sudo -n /usr/bin/test -d "$DEST"
+            ! sudo -n /usr/bin/test -L "$DEST"
+            test "$(sudo -n cat "$DEST/owner-marker")" = IMMICH-RECOVERY-2164
           else
-            echo SYNOLOGY_SSH_PORT_UNAVAILABLE
+            sudo -n /usr/bin/mkdir -m 700 "$DEST"
+            printf '%s\n' IMMICH-RECOVERY-2164 | sudo -n /usr/bin/tee "$DEST/owner-marker" >/dev/null
           fi
-          echo "===== TOWER LOCAL COPY PATH ====="
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
+          sudo -n /usr/bin/install -m 0600 "$W/nas-local-match.py" "$DEST/nas-local-match.py"
+          test "$(sha256sum "$W/nas-local-match.py" | cut -d' ' -f1)" = "$(sudo -n /usr/bin/sha256sum "$DEST/nas-local-match.py" | cut -d' ' -f1)"
+          echo NAS_LOCAL_MATCH_SCRIPT_STAGED
+          # Wait for the complete, protected SSD4 hash index and send only sizes+digests, not images or credentials.
+          cat > "$W/send-ssd4-digests.sh" <<'QUEUE'
+          #!/bin/bash
           set -Eeuo pipefail
-          test "$(hostname -s)" = TowerPC
-          P=$(readlink -e /dev/disk/by-uuid/1623b3a5-ce5c-4540-ae44-a7b7f66ad754)
-          D="/dev/$(lsblk -dn -o PKNAME "$P" | xargs)"
-          test "$(lsblk -dn -o SERIAL "$D" | xargs)" = 9P50427000681
-          test "$(blockdev --getro "$P")" = 1
-          test "$(blockdev --getro "$D")" = 1
-          findmnt -n -o SOURCE,TARGET,OPTIONS -M /mnt/ssd4-backup-ro
-          findmnt -n -o SOURCE,TARGET,OPTIONS -M /home/joshan/.local/state/ssd4-recovery/new-nfs
-          cat /var/lib/immich-recovery/ssd4-backup-index/progress.txt
-          REMOTE
+          umask 077
+          W="$HOME/.local/state/ssd4-recovery"
+          DEST=/mnt/synology/Joshan/.immich-recovery-2164
+          exec >> "$W/nas-local-hash-batch.log" 2>&1
+          SSH=(ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor)
+          echo "WAITING_FOR_SSD4_HASH_INDEX $(date -Is)"
+          for i in $(seq 1 480); do
+              status=$("${SSH[@]}" 'sudo -n systemctl show immich-ssd4-backup-index -p SubState -p Result')
+              grep -q '^Result=success$' <<< "$status"
+              if grep -q '^SubState=exited$' <<< "$status"; then break; fi
+              grep -q '^SubState=running$' <<< "$status"
+              sleep 15
+          done
+          grep -q '^SubState=exited$' <<< "$status"
+          "${SSH[@]}" 'sudo -n python3 -' > "$W/ssd4-digests.tsv.tmp" <<'PY'
+          import sqlite3, os, subprocess
+          p="/var/lib/immich-recovery/ssd4-backup-index/backup-sha256.sqlite"
+          part=os.path.realpath("/dev/disk/by-uuid/1623b3a5-ce5c-4540-ae44-a7b7f66ad754")
+          assert subprocess.check_output(["blockdev","--getro",part],text=True).strip()=="1"
+          assert subprocess.check_output(["findmnt","-n","-o","SOURCE","-M","/mnt/ssd4-backup-ro"],text=True).strip()==part
+          db=sqlite3.connect("file:"+p+"?mode=ro",uri=True,timeout=10)
+          assert db.execute("SELECT v FROM meta WHERE k='identity'").fetchone()[0]=="1623b3a5-ce5c-4540-ae44-a7b7f66ad754:9P50427000681:media-clean-v1"
+          assert db.execute("SELECT v FROM meta WHERE k='hash_complete'").fetchone()
+          for size,digest in db.execute("SELECT DISTINCT size,lower(hex(sha256)) FROM files WHERE status='OK' AND length(sha256)=32 ORDER BY size"):
+              print(f"{size}\t{digest}")
+          PY
+          test -s "$W/ssd4-digests.tsv.tmp"
+          mv "$W/ssd4-digests.tsv.tmp" "$W/ssd4-digests.tsv"
+          test "$(findmnt -n -t nfs4 -o SOURCE -M /mnt/synology)" = '192.168.0.202:/volume1/homes'
+          test "$(sudo -n cat "$DEST/owner-marker")" = IMMICH-RECOVERY-2164
+          sudo -n /usr/bin/install -m 0600 "$W/ssd4-digests.tsv" "$DEST/ssd4-digests.tsv.tmp"
+          test "$(sha256sum "$W/ssd4-digests.tsv" | cut -d' ' -f1)" = "$(sudo -n /usr/bin/sha256sum "$DEST/ssd4-digests.tsv.tmp" | cut -d' ' -f1)"
+          sudo -n /usr/bin/mv "$DEST/ssd4-digests.tsv.tmp" "$DEST/ssd4-digests.tsv"
+          echo "NAS_HASH_BATCH_READY $(date -Is)"
+          wc -l "$W/ssd4-digests.tsv"
+          QUEUE
+          chmod 700 "$W/send-ssd4-digests.sh"
+          bash -n "$W/send-ssd4-digests.sh"
+          test "$(systemctl --user show immich-nas-hash-batch -p MainPID --value)" = 0
+          systemd-run --user --unit=immich-nas-hash-batch --setenv=HOME="$HOME" --property=Nice=19 --property=RemainAfterExit=yes /bin/bash "$W/send-ssd4-digests.sh"
+          sleep 2
+          systemctl --user show immich-nas-hash-batch -p SubState -p Result -p MainPID
+          tail -3 "$W/nas-local-hash-batch.log"
           
