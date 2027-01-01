@@ -12,7 +12,7 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Read live recovery status
+      - name: Inspect live transfers and SSD4 shared-media source
         shell: bash
         run: |
           set -eu
@@ -21,17 +21,44 @@ jobs:
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           date -Is
           python3 "$W/immich-transfer-status.py" || true
-          systemctl --user show immich-nas-hash-batch immich-synology-media-v3 immich-synology-homes-v4 immich-synology-shared-queue -p Id -p SubState -p Result
-          tail -5 "$W/nas-local-hash-batch.log"
+          systemctl --user show immich-fast-route-coordinator immich-nas-hash-batch immich-synology-media-v3 immich-synology-homes-v4 immich-synology-shared-queue -p Id -p SubState -p Result
+          tail -3 "$W/fast-route-coordinator.log" || true
+          tail -3 "$W/nas-local-hash-batch.log" || true
           D=/mnt/synology/Joshan/.immich-recovery-2164
-          test "$(sudo -n cat "$D/owner-marker")" = IMMICH-RECOVERY-2164
-          for f in ssd4-digests.tsv nas-match-progress.txt nas-matches.jsonl; do
-            sudo -n stat -c '%n %s bytes' "$D/$f" || true
-          done
           sudo -n tail -12 "$D/nas-match-progress.txt" || true
+          sudo -n stat -c '%n %s bytes' "$D/ssd4-digests.tsv" "$D/nas-matches.jsonl" || true
+          echo "=== shared queue plan ==="
+          sed -n '1,160p' "$W/shared-photo-queue.sh"
+          echo "=== two transfer activity samples ==="
+          for i in 1 2; do
+            date -Is
+            for p in $(pgrep -x rsync || true); do
+              sudo -n awk '/^(rchar|wchar|read_bytes|write_bytes):/ {print}' "/proc/$p/io" || true
+              ps -p "$p" -o pid,stat,etime,wchan:24
+            done
+            ip -s link | grep -A 5 'state UP' || true
+            if [ "$i" = 1 ]; then sleep 12; fi
+          done
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
-          systemctl show immich-ssd4-local-stage immich-ssd4-backup-index -p Id -p SubState -p Result
-          cat /var/lib/immich-recovery/ssd4-backup-index/local-stage-progress.txt
+          set -eu
+          systemctl show immich-ssd4-local-stage immich-ssd4-backup-index immich-ssd4-materialize -p Id -p SubState -p Result
+          B=/var/lib/immich-recovery/ssd4-backup-index
+          cat "$B/local-stage-progress.txt" || true
+          cat "$B/materialize-progress.txt" || true
           findmnt -n -o SOURCE,TARGET,OPTIONS -M /mnt/ssd4-backup-ro
-          qm guest exec 101 --timeout 20 -- /bin/bash -c 'systemctl show immich-shared-photo-inventory immich-shared-photo-copy -p Id -p SubState -p Result'
+          findmnt -n -o SOURCE,TARGET,OPTIONS -M /home/joshan/.local/state/ssd4-recovery/new-nfs
+          df -h /home/joshan/.local/state/ssd4-recovery/new-nfs
+          python3 - <<'PY'
+          import sqlite3,os
+          db=sqlite3.connect('file:/var/lib/immich-recovery/ssd4-backup-index/backup-sha256.sqlite?mode=ro',uri=True)
+          print('META',db.execute('SELECT * FROM meta').fetchall())
+          from collections import Counter
+          groups=Counter();sizes=Counter()
+          for p,s,h,status in db.execute('SELECT path,size,sha256,status FROM files'):
+              p=os.fsdecode(p)
+              k=p.split('/photo/',1)[0] if '/photo/' in p else p.split('/homes/',1)[0] if '/homes/' in p else '/'.join(p.split('/')[:3])
+              groups[k]+=1;sizes[k]+=s
+          print('INDEX GROUPS',[(k,groups[k],round(sizes[k]/2**30,2)) for k in groups])
+          print('PATH SHAPE', [os.fsdecode(x[0]).split('/')[:5] for x in db.execute("SELECT path FROM files LIMIT 2")])
+          PY
           REMOTE
