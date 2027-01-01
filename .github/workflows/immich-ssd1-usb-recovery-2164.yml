@@ -1,4 +1,4 @@
-name: Immich restore path preflight (#2164)
+name: Read-only Immich system backup inspection (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -12,32 +12,55 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Identify Immich network and read-only offline inspection capabilities
+      - name: Inspect only verified Immich boot-disk backup via isolated read-only NBD
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
-          echo IMMICH_ADDRESS
-          getent ahostsv4 immich immich.lan immich.tailor || true
-          ip neigh show | grep -iF 'bc:24:11:bc:3d:f3' || true
-          echo TRUENAS_WEB
-          curl --noproxy '*' -sS --max-time 5 -o /dev/null -w 'HTTP=%{http_code}\n' http://192.168.0.205/
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'REMOTE'
           set -Eeuo pipefail
           test "$(hostname -s)" = TowerPC
           test "$(sudo -n /usr/sbin/qm status 101)" = 'status: stopped'
           test "$(sudo -n /usr/sbin/qm status 100)" = 'status: running'
-          echo IMMICH_OFFLINE_INSPECTION_TOOLS
-          for a in guestfish virt-cat virt-filesystems qemu-nbd qemu-img; do command -v "$a" || true; done
-          echo IMMICH_CONFIG_STILL_UNCHANGED
           C="$HOME/.local/state/ssd4-recovery/pre-ssd3-truenas-20270101"
-          sudo -n /usr/sbin/qm config 101 | cmp - "$C/vm-101.conf"
-          echo VERIFIED_BACKUP_IMAGE
-          B=/mnt/immich-backup/Immich-VM-Recovery-20261229-053852
-          test "$(findmnt -n -o SOURCE -M /mnt/immich-backup)" = "$(readlink -f /dev/disk/by-id/ata-WDC_WD1005FBYZ-01YCBB2_WD-WMC6M0H9UJ18-part1)"
-          grep -F '101/vm-101-disk-1.qcow2: OK' "$C/backup-verification.log"
-          echo NBD_DEVICE_STATE
-          lsblk -o NAME,RO,SIZE,TYPE,MOUNTPOINTS | grep -E '^nbd|^NAME' || true
-          echo CURRENT_BACKUP_CAPACITY
-          df -h /mnt/immich-backup
+          grep -Fx '101/vm-101-disk-1.qcow2: OK' "$C/backup-verification.log"
+          B=/mnt/immich-backup
+          test "$(findmnt -n -o SOURCE -M "$B")" = "$(readlink -f /dev/disk/by-id/ata-WDC_WD1005FBYZ-01YCBB2_WD-WMC6M0H9UJ18-part1)"
+          I="$B/Immich-VM-Recovery-20261229-053852/101/vm-101-disk-1.qcow2"
+          info=$(sudo -n /usr/bin/qemu-img info --output=json "$I")
+          python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["format"]=="qcow2" and d["virtual-size"]==32212254720 and not d.get("backing-filename")' <<< "$info"
+          if ! test -d /sys/module/nbd; then sudo -n /usr/sbin/modprobe nbd max_part=8; fi
+          N=/dev/nbd15
+          test -b "$N"
+          test "$(cat /sys/class/block/nbd15/size)" = 0
+          test ! -e /sys/class/block/nbd15/pid
+          M=$(mktemp -d "$HOME/.local/state/ssd4-recovery/immich-readonly.XXXXXX")
+          connected=0
+          cleanup() {
+            if mountpoint -q "$M"; then sudo -n /usr/bin/umount "$M" || return; fi
+            if test "$connected" = 1; then sudo -n /usr/bin/qemu-nbd --disconnect "$N" || return; fi
+            rmdir "$M"
+          }
+          trap cleanup EXIT
+          sudo -n /usr/bin/qemu-nbd --read-only --format=qcow2 --connect="$N" "$I"
+          connected=1
+          sleep 2
+          test "$(cat /sys/class/block/nbd15/ro)" = 1
+          echo BACKUP_PARTITIONS
+          lsblk -o NAME,RO,SIZE,TYPE,FSTYPE,MOUNTPOINTS "$N"
+          P=$(lsblk -nr -b -o NAME,TYPE,FSTYPE,SIZE "$N" | awk '$2=="part" && $3=="ext4" && $4>5368709120 {print "/dev/"$1}')
+          test -n "$P"
+          test "$(printf '%s\n' "$P" | wc -l)" = 1
+          test "$(lsblk -dn -o RO "$P")" = 1
+          sudo -n /usr/bin/mount -t ext4 -o ro,noload "$P" "$M"
+          findmnt -n -o SOURCE,OPTIONS -M "$M" | grep -E '(^|,)ro(,|$)| ro,'
+          echo ORIGINAL_FSTAB_NFS_MOUNTS
+          sudo -n /usr/bin/cat "$M/etc/fstab" | awk '$0 !~ /^[[:space:]]*#/ && $3 ~ /^nfs/ {print $1, $2, $3}'
+          echo ORIGINAL_COMPOSE_FILE_LOCATIONS
+          for d in opt srv home; do
+            if test -d "$M/$d"; then
+              sudo -n /usr/bin/find "$M/$d" -xdev -maxdepth 4 -type f \( -name 'docker-compose.yml' -o -name 'compose.yml' -o -name 'docker-compose.yaml' -o -name 'compose.yaml' \) -printf '%P\n' | sed "s|^|/$d/|"
+            fi
+          done
+          echo INSPECTION_COMPLETE
           REMOTE
