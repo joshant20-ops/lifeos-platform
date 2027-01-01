@@ -12,7 +12,7 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Audit PostgreSQL on its isolated copy using existing exact container image
+      - name: Reconcile original asset paths and external library ownership on isolated DB
         shell: bash
         run: |
           set -eu
@@ -21,45 +21,67 @@ jobs:
           set -eu
           script=$(cat <<'GUEST'
           set -Eeuo pipefail
-          test "$(hostname -s)" = ImmichDebian12VM
           test "$(systemctl is-active docker)" = inactive
           W=/var/lib/immich-recovery
-          test -d "$W/postgres-before-start"
-          test -z "$(rsync -aHAXcn --numeric-ids --itemize-changes /opt/immich/postgres/ "$W/postgres-before-start/")"
-          test ! -e "$W/pg-audit-data"
-          cp -a --reflink=auto "$W/postgres-before-start" "$W/pg-audit-data"
-          install -d -m 0700 "$W/pg-audit"
+          test -d "$W/pg-audit-data"
           IMAGE='ghcr.io/immich-app/postgres@sha256:bcf63357191b76a916ae5eb93464d65c07511da41e3bf7a8416db519b40b1c23'
-          ctr -n moby images ls -q | grep -Fx "$IMAGE"
-          cat > "$W/pg-audit/check.sh" <<'SH'
-          #!/bin/bash
-          set -Eeuo pipefail
-          umask 077
-          export PATH="/usr/lib/postgresql/14/bin:$PATH"
-          command -v gosu pg_ctl psql
-          test "$(cat /var/lib/postgresql/data/PG_VERSION)" = 14
-          # The audit database has no network listener, and uses an isolated local socket.
-          DB_USER=$(sed -n 's/^DB_USERNAME=//p' /audit/config.env | head -1)
-          DB_NAME=$(sed -n 's/^DB_DATABASE_NAME=//p' /audit/config.env | head -1)
-          DB_USER=${DB_USER:-postgres}
-          DB_NAME=${DB_NAME:-immich}
-          export PGPASSWORD=$(sed -n 's/^DB_PASSWORD=//p' /audit/config.env | head -1)
-          install -d -m 0700 -o postgres -g postgres /tmp/immich-audit
-          gosu postgres pg_ctl -D /var/lib/postgresql/data -l /tmp/immich-audit/pg.log -o "-c listen_addresses='' -c unix_socket_directories=/tmp/immich-audit -p 55432" -w -t 30 start
-          trap 'gosu postgres pg_ctl -D /var/lib/postgresql/data -w -t 20 stop -m fast >/dev/null' EXIT
-          psql -X -h /tmp/immich-audit -p 55432 -U "$DB_USER" -d "$DB_NAME" -v ON_ERROR_STOP=1 -At <<'SQL'
-          SELECT 'DATABASE_OK|'||current_setting('server_version');
-          SELECT table_name||'|'||string_agg(column_name,',' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_schema='public' AND table_name IN ('assets','asset','users','user','libraries','library','system_metadata','system_config','asset_files','asset_file') GROUP BY table_name ORDER BY table_name;
-          SQL
-          SH
-          chmod 700 "$W/pg-audit/check.sh"
-          # No host networking or published ports; only the scratch DB and read-only config are mounted.
-          ctr -n moby run --rm --mount "type=bind,src=$W/pg-audit-data,dst=/var/lib/postgresql/data,options=rbind:rw" --mount "type=bind,src=$W/pg-audit,dst=/audit,options=rbind:rw" --mount "type=bind,src=/opt/immich/.env,dst=/audit/config.env,options=rbind:ro" "$IMAGE" immich-pg-audit-2164 /bin/bash /audit/check.sh
-          echo ISOLATED_DB_AUDIT_COMPLETE
+          python3 - <<'PY'
+          import pathlib
+          w=pathlib.Path('/var/lib/immich-recovery/pg-audit')
+          s=(w/'check.sh').read_text()
+          s=s[:s.index('psql -X')]
+          s+='''PSQL=(psql -X -h /tmp/immich-audit -p 55432 -U "$DB_USER" -d "$DB_NAME" -v ON_ERROR_STOP=1 -At)
+          "${PSQL[@]}" -c 'select row_to_json(t) from (select "originalPath" as path,"isExternal" as external,"deletedAt" is not null as deleted,"ownerId" as owner,encode(checksum,$$hex$$) as checksum from asset) t' > /audit/assets.jsonl
+          "${PSQL[@]}" -c 'select row_to_json(t) from (select id,"ownerId" as owner,"importPaths" as paths,"deletedAt" is not null as deleted from library) t' > /audit/libraries.jsonl
+          "${PSQL[@]}" -c 'select row_to_json(t) from (select id,name,"storageLabel","isAdmin" as admin,"deletedAt" is not null as deleted from "user") t' > /audit/users.jsonl
+          "${PSQL[@]}" -c 'select key from system_metadata order by key'
+          '''
+          (w/'paths.sh').write_text(s)
+          PY
+          ctr -n moby run --rm --mount "type=bind,src=$W/pg-audit-data,dst=/var/lib/postgresql/data,options=rbind:rw" --mount "type=bind,src=$W/pg-audit,dst=/audit,options=rbind:rw" --mount "type=bind,src=/opt/immich/.env,dst=/audit/config.env,options=rbind:ro" "$IMAGE" immich-pg-audit-2164 /bin/bash /audit/paths.sh
+          python3 - <<'PY'
+          import pathlib,json,collections,os
+          w=pathlib.Path('/var/lib/immich-recovery/pg-audit')
+          users={j['id']:j for j in map(json.loads,(w/'users.jsonl').open())}
+          print('Active accounts',sum(not j['deleted'] for j in users.values()),'admins',sum(j['admin'] and not j['deleted'] for j in users.values()))
+          print('External library scopes (known root only):')
+          allowed={'Joshan','Arpana','Bharat','Preanka','admin'}
+          for j in map(json.loads,(w/'libraries.jsonl').open()):
+              if j['deleted']:continue
+              u=users.get(j['owner'],{})
+              o=u.get('name','').split()[0] if u.get('name') else ''
+              o=o if o in allowed else ('admin' if u.get('admin') else 'other account')
+              for p in j['paths']:
+                  parts=p.strip('/').split('/')
+                  label='/'+parts[0] if parts and parts[0] in ('data','import-synology','shared','Shared','upload') else 'other path'
+                  if parts and parts[0]=='import-synology':
+                      label+='/'+(parts[1] if len(parts)>1 and parts[1] in allowed else ('(broad root)' if len(parts)==1 else '(other subtree)'))
+                  print(o,label)
+          c=collections.Counter()
+          for j in map(json.loads,(w/'assets.jsonl').open()):
+              if j['deleted']:continue
+              p=j['path'];parts=p.strip('/').split('/')
+              if '..' in parts or not parts:c['unsafe']+=1;continue
+              if parts[0]=='import-synology':
+                  target=pathlib.Path('/mnt/immich').joinpath(*parts)
+                  c['external total']+=1;c['external exists' if target.is_file() else 'external missing']+=1
+              elif parts[0] in ('data','upload','library'):
+                  # Legacy Immich uses relative upload/ paths for /data; report candidates separately.
+                  candidates=[]
+                  if parts[0]=='data':candidates=[parts[1:]]
+                  elif parts[0]=='upload': candidates=[parts,parts[1:]]
+                  else:candidates=[parts]
+                  c['managed total']+=1
+                  c['managed currently available' if any(pathlib.Path('/mnt/immich/library').joinpath(*x).is_file() for x in candidates) else 'managed currently absent']+=1
+                  c['managed recovered source candidate' if any(pathlib.Path('/mnt/immich/recovery-ssd1/library').joinpath(*x).is_file() for x in candidates) else 'managed not yet recovered']+=1
+              else:c['other path total']+=1
+          print(dict(c))
+          (w/'reconcile-summary.json').write_text(json.dumps(dict(c))+'\n')
+          PY
           systemctl show immich-managed-media-restore -p SubState -p Result
-          tail -c 260 "$W/managed-media-restore.log"
+          tail -c 280 "$W/managed-media-restore.log"
           GUEST
           )
-          result=$(qm guest exec 101 --timeout 100 -- /bin/bash -c "$script")
+          result=$(qm guest exec 101 --timeout 110 -- /bin/bash -c "$script")
           printf '%s\n' "$result" | python3 -c 'import json,sys; j=json.load(sys.stdin); print(j.get("out-data","")); print(j.get("err-data","")); assert j.get("exitcode")==0'
           REMOTE
