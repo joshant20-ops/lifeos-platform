@@ -12,54 +12,51 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 6
     steps:
-      - name: Final backup and native catalog deployment (isolated, no external port)
+      - name: Inspect native app pulling and prepare a scoped restore archive
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
           W="$HOME/.local/state/ssd4-recovery"
-          echo ==== VERIFY CLONE AND LAUNCH NATIVE APP ====
+          echo ==== NATIVE DEPLOYMENT STATUS ====
           ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'bash -s' <<'NAS'
           set -Eeuo pipefail
           python3 - <<'PY'
-          import json,subprocess,secrets,os,time
-          def mid(*a):
-              return json.loads(subprocess.check_output(['midclt','call',*a]))
-          assert mid('docker.config')['pool']=='MediaPool4TB'
-          assert mid('app.query')==[]
-          for i in (1486,1487):
-              j=mid('core.get_jobs',json.dumps([['id','=',i]]))[0]
-              print('CLONE_OWNER_JOB',i,j['state'])
-              assert j['state']=='SUCCESS'
-          base='/mnt/MediaPool4TB/ImmichNativeStage2164'
-          for name in ('library','Shared'):
-              p=base+'/'+name
-              assert os.path.isdir(p) and os.stat(p).st_uid==568 and os.path.realpath(p)==p
-          # Conservative memory gate before pulling containers; old VM is offline.
-          for i in range(30):
-              m=dict((l.split(':')[0],int(l.split()[1])) for l in open('/proc/meminfo') if l.startswith(('MemTotal:','MemAvailable:')))
-              if m['MemTotal']>=8*1024**2 and m['MemAvailable']>=2*1024**2:break
-              time.sleep(3)
-          print('TRUENAS_MEMORY_KIB',m)
-          assert m['MemTotal']>=8*1024**2 and m['MemAvailable']>=2*1024**2, 'Insufficient available TrueNAS memory'
-          d=mid('catalog.get_app_details','immich','{"train":"community"}')
-          assert d['latest_version']=='1.16.0' and d['latest_app_version']=='v4.0.1'
-          v=d['versions']['1.16.0']['values']
-          v['TZ']='Europe/London'
-          v['immich']['enable_ml']=False
-          v['immich']['additional_envs']=[{'name':'DB_SKIP_MIGRATIONS','value':'true'}]
-          v['postgres']['image_selector']='vectorchord_18_image'
-          v['postgres']['storage_type']='HDD'
-          v['postgres']['password']=secrets.token_hex(32)
-          v['redis']['password']=secrets.token_hex(32)
-          v['network']['web_port']['bind_mode']='exposed'
-          v['storage']['data']={'type':'host_path','host_path_config':{'acl_enable':False,'path':base+'/library'}}
-          v['storage']['additional_storage']=[{'type':'host_path','read_only':True,'mount_path':'/import-synology','host_path_config':{'acl_enable':False,'path':base+'/Shared'}}]
-          v['resources']['limits']={'cpus':2,'memory':3072}
-          p=subprocess.run(['midclt','call','app.create',json.dumps({'catalog_app':'immich','app_name':'immich','train':'community','version':'1.16.0','values':v})],capture_output=True,text=True)
-          if p.returncode:
-              msg=(p.stdout+p.stderr).replace(v['postgres']['password'],'[redacted]').replace(v['redis']['password'],'[redacted]')
-              print(msg[-2000:]); raise SystemExit(1)
-          print('NATIVE_CREATE_JOB',int(p.stdout.strip()))
+          import json,subprocess,yaml
+          def mid(*a):return json.loads(subprocess.check_output(['midclt','call',*a]))
+          j=mid('core.get_jobs','[["id","=",1496]]')[0]
+          # Do not print exception/result/arguments which may contain generated credentials.
+          print('CREATE',j['state'],j.get('progress',{}).get('percent'),str(j.get('progress',{}).get('description',''))[:250])
+          for x in mid('app.query'):
+              print('APP',x.get('name'),x.get('state'),x.get('human_version'))
+              w=x.get('active_workloads',{})
+              print('WORKLOAD_KEYS',list(w))
+              for c in w.get('container_details',[]):
+                  print('CONTAINER', {k:c.get(k) for k in ('service_name','state','image','id')})
+          c=yaml.safe_load(open('/var/run/middleware/ix-apps/catalogs/trains/community/immich/1.16.0/ix_values.yaml'))
+          print('CATALOG_DB', {k:v for k,v in c.get('consts',{}).items() if k in ('db_name','db_user','pgvecto_container_name','base_path')})
+          print('CATALOG_DB_IMAGE',c.get('images',{}).get('vectorchord_18_image'))
+          print('RAM_AVAILABLE_KIB',next(l.strip() for l in open('/proc/meminfo') if l.startswith('MemAvailable:')))
           PY
           NAS
+          echo ==== PRIVATE RESTORE COPY ====
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          test "$(hostname -s)" = TowerPC
+          test "$(qm status 101)" = 'status: stopped'
+          P=$(findmnt -rn -t nfs,nfs4 -o SOURCE,TARGET | awk '$1=="192.168.0.205:/mnt/MediaPool4TB/Immich" || $1=="truenas.lan:/mnt/MediaPool4TB/Immich" {print $2; exit}')
+          test -n "$P"; mountpoint -q "$P"
+          B="$P/.native-migration-2164/20270101T215635Z/immich-v2.3.1.dump"
+          hash=82f9756c9c82a35903a48820ef21612270d9332060c9f5700dc7674a27bf6008
+          printf '%s  %s\n' "$hash" "$B" | sha256sum -c -
+          D="$P/.native-migration-2164/restore-helper"
+          test ! -e "$D"
+          install -d -m 700 "$D"
+          install -m 400 "$B" "$D/source.dump"
+          cmp "$B" "$D/source.dump"
+          # Scoped, dedicated restore-only copy accessible to an unprivileged database client container.
+          chown 999:999 "$D/source.dump"
+          chown 999:999 "$D"
+          test "$(stat -c '%a:%u:%g' "$D/source.dump")" = 400:999:999
+          echo RESTORE_HELPER_COPY_VERIFIED
+          REMOTE
