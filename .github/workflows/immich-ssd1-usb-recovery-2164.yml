@@ -12,88 +12,19 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Start independent persistent transfer and checksum verification units, no original deletion
+      - name: Diagnose both transient restore services
         shell: bash
         run: |
-          set -Eeuo pipefail
-          trap 'echo "FAILED_LINE=$LINENO"' ERR
+          set -eu
           test "$(hostname -s)" = Docker
-          umask 077
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           W="$HOME/.local/state/ssd4-recovery"
-          M="$W/new-nfs"
-          S=192.168.0.205:/mnt/MediaPool4TB/Immich
-          test "$(findmnt -n -o SOURCE -M "$M")" = "$S"
-          test "$(findmnt -n -t nfs4 -o SOURCE -M /mnt/synology)" = '192.168.0.202:/volume1/homes'
-          echo "LINGER=$(loginctl show-user "$(id -un)" -p Linger --value)"
-          test "$(loginctl show-user "$(id -un)" -p Linger --value)" = yes
-          test -d /mnt/synology/Joshan/Photos
-          for unit in immich-synology-restore immich-ssd1-stage; do
-            pid=$(systemctl --user show "$unit" -p MainPID --value || true)
-            echo "$unit PID=${pid:-absent}"
-            test "${pid:-0}" = 0
+          for u in immich-synology-restore immich-ssd1-stage; do
+            systemctl --user show "$u" -p Id -p ExecMainStatus -p Result -p MainPID -p SubState
+            journalctl --user -u "$u" --no-pager -n 12
           done
-          # Directory creation occurs only after verifying exact destination mount.
-          sudo -n /usr/bin/mkdir -p "$M/import-synology/Joshan/Photos" "$M/recovery-ssd1/library"
-          cat > "$W/nas-restore.sh" <<'SH'
-          #!/bin/bash
-          set -Eeuo pipefail
-          umask 077
-          W="$HOME/.local/state/ssd4-recovery"
-          M="$W/new-nfs"
-          src=/mnt/synology/Joshan/Photos/
-          dst="$M/import-synology/Joshan/Photos/"
-          guard() {
-            test "$(hostname -s)" = Docker
-            test "$(findmnt -n -o SOURCE -M "$M")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
-            test "$(findmnt -n -t nfs4 -o SOURCE -M /mnt/synology)" = '192.168.0.202:/volume1/homes'
-            test -d "$src" && test -d "$dst"
-          }
-          guard
-          exec >> "$W/nas-restore.log" 2>&1
-          echo "COPY_STARTED $(date -Is)"
-          sudo -n /usr/bin/rsync -rt --no-links --no-devices --no-specials --ignore-existing --partial-dir=.immich-rsync-partial --exclude='@eaDir/' --no-inc-recursive --info=progress2,stats2 --human-readable --bwlimit=20000 "$src" "$dst"
-          guard
-          echo "COPY_FINISHED $(date -Is); VERIFYING CONTENT"
-          sudo -n /usr/bin/rsync -rcn --no-links --no-devices --no-specials --exclude='@eaDir/' --exclude='.immich-rsync-partial/' --out-format='%i' "$src" "$dst" > "$W/nas-restore-verify.txt"
-          test ! -s "$W/nas-restore-verify.txt"
-          echo "CHECKSUM_VERIFIED $(date -Is)"
-          SH
-          cat > "$W/ssd1-stage.sh" <<'SH'
-          #!/bin/bash
-          set -Eeuo pipefail
-          umask 077
-          W="$HOME/.local/state/ssd4-recovery"
-          exec >> "$W/ssd1-restore.log" 2>&1
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'REMOTE'
-          set -Eeuo pipefail
-          umask 077
-          W="$HOME/.local/state/ssd4-recovery"
-          M="$W/new-nfs"
-          src=/mnt/immich-backup/Immich-Media-Recovery/library/
-          dst="$M/recovery-ssd1/library/"
-          guard() {
-            test "$(hostname -s)" = TowerPC
-            test "$(sudo -n /usr/sbin/qm status 101)" = 'status: stopped'
-            test "$(findmnt -n -o SOURCE -M "$M")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
-            test "$(findmnt -n -o SOURCE -M /mnt/immich-backup)" = "$(readlink -f /dev/disk/by-id/ata-WDC_WD1005FBYZ-01YCBB2_WD-WMC6M0H9UJ18-part1)"
-            test -d "$src" && test -d "$dst"
-          }
-          guard
-          echo "COPY_STARTED $(date -Is)"
-          sudo -n /usr/bin/rsync -rt --no-links --no-devices --no-specials --ignore-existing --partial-dir=.immich-rsync-partial --no-inc-recursive --info=progress2,stats2 --human-readable --bwlimit=40000 "$src" "$dst"
-          guard
-          echo "COPY_FINISHED $(date -Is); VERIFYING CONTENT"
-          sudo -n /usr/bin/rsync -rcn --no-links --no-devices --no-specials --exclude='.immich-rsync-partial/' --out-format='%i' "$src" "$dst" > "$W/ssd1-stage-verify.txt"
-          test ! -s "$W/ssd1-stage-verify.txt"
-          echo "CHECKSUM_VERIFIED $(date -Is)"
-          REMOTE
-          SH
-          chmod 700 "$W/nas-restore.sh" "$W/ssd1-stage.sh"
-          bash -n "$W/nas-restore.sh"
-          bash -n "$W/ssd1-stage.sh"
-          systemd-run --user --unit=immich-synology-restore --property=Nice=19 --property=RemainAfterExit=yes "$W/nas-restore.sh"
-          systemd-run --user --unit=immich-ssd1-stage --property=Nice=19 --property=RemainAfterExit=yes "$W/ssd1-stage.sh"
-          sleep 3
-          systemctl --user show immich-synology-restore immich-ssd1-stage -p Id -p ActiveState -p SubState -p Result -p MainPID
-          for l in "$W/nas-restore.log" "$W/ssd1-restore.log"; do if test -f "$l"; then tail -c 500 "$l"; echo; fi; done
+          ls -ld "$W" "$W/new-nfs" "$W/new-nfs/import-synology/Joshan/Photos" "$W/new-nfs/recovery-ssd1/library"
+          ls -l "$W/nas-restore.sh" "$W/ssd1-stage.sh"
+          findmnt -M "$W/new-nfs" -o SOURCE,FSTYPE
+          findmnt -M /mnt/synology -t nfs4 -o SOURCE,FSTYPE
+          sudo -n test -d /mnt/synology/Joshan/Photos && echo source_exists
