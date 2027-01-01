@@ -12,53 +12,32 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Inspect live transfers and SSD4 shared-media source
+      - name: Verify shared archive source and local TrueNAS copy access
         shell: bash
         run: |
-          set -eu
+          set -Eeuo pipefail
           test "$(hostname -s)" = Docker
           W="$HOME/.local/state/ssd4-recovery"
-          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          date -Is
-          python3 "$W/immich-transfer-status.py" || true
-          systemctl --user show immich-fast-route-coordinator immich-nas-hash-batch immich-synology-media-v3 immich-synology-homes-v4 immich-synology-shared-queue -p Id -p SubState -p Result
-          tail -3 "$W/fast-route-coordinator.log" || true
-          tail -3 "$W/nas-local-hash-batch.log" || true
-          D=/mnt/synology/Joshan/.immich-recovery-2164
-          sudo -n tail -12 "$D/nas-match-progress.txt" || true
-          sudo -n stat -c '%n %s bytes' "$D/ssd4-digests.tsv" "$D/nas-matches.jsonl" || true
-          echo "=== shared queue plan ==="
-          sed -n '1,160p' "$W/shared-photo-queue.sh"
-          echo "=== two transfer activity samples ==="
-          for i in 1 2; do
-            date -Is
-            for p in $(pgrep -x rsync || true); do
-              sudo -n awk '/^(rchar|wchar|read_bytes|write_bytes):/ {print}' "/proc/$p/io" || true
-              ps -p "$p" -o pid,stat,etime,wchan:24
-            done
-            ip -s link | grep -A 5 'state UP' || true
-            if [ "$i" = 1 ]; then sleep 12; fi
-          done
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
           set -eu
-          systemctl show immich-ssd4-local-stage immich-ssd4-backup-index immich-ssd4-materialize -p Id -p SubState -p Result
-          B=/var/lib/immich-recovery/ssd4-backup-index
-          cat "$B/local-stage-progress.txt" || true
-          cat "$B/materialize-progress.txt" || true
-          findmnt -n -o SOURCE,TARGET,OPTIONS -M /mnt/ssd4-backup-ro
-          findmnt -n -o SOURCE,TARGET,OPTIONS -M /home/joshan/.local/state/ssd4-recovery/new-nfs
-          df -h /home/joshan/.local/state/ssd4-recovery/new-nfs
+          D=/dev/disk/by-id/ata-P3-2TB_9P50427000681
+          test "$(blockdev --getro "$D")" = 1
+          test "$(blockdev --getro "${D}-part1")" = 1
+          test "$(findmnt -n -o SOURCE -M /mnt/ssd4-backup-ro)" = "$(readlink -f "${D}-part1")"
+          N=/home/joshan/.local/state/ssd4-recovery/new-nfs
+          test "$(findmnt -n -o SOURCE -M "$N")" = 192.168.0.205:/mnt/MediaPool4TB/Immich
           python3 - <<'PY'
-          import sqlite3,os
+          import sqlite3,collections,os
           db=sqlite3.connect('file:/var/lib/immich-recovery/ssd4-backup-index/backup-sha256.sqlite?mode=ro',uri=True)
-          print('META',db.execute('SELECT * FROM meta').fetchall())
-          from collections import Counter
-          groups=Counter();sizes=Counter()
-          for p,s,h,status in db.execute('SELECT path,size,sha256,status FROM files'):
-              p=os.fsdecode(p)
-              k=p.split('/photo/',1)[0] if '/photo/' in p else p.split('/homes/',1)[0] if '/homes/' in p else '/'.join(p.split('/')[:3])
-              groups[k]+=1;sizes[k]+=s
-          print('INDEX GROUPS',[(k,groups[k],round(sizes[k]/2**30,2)) for k in groups])
-          print('PATH SHAPE', [os.fsdecode(x[0]).split('/')[:5] for x in db.execute("SELECT path FROM files LIMIT 2")])
+          counts=collections.Counter(); sizes=collections.Counter()
+          for p,s,h,st in db.execute('SELECT path,size,sha256,status FROM files'):
+              if os.fsencode(p).startswith(b'Tailor_1/photo/'):
+                  counts[st]+=1;sizes[st]+=s
+          print('SSD4_SHARED',dict(counts),{k:round(v/2**30,3) for k,v in sizes.items()})
+          assert counts['OK']>0
+          print('SRC_DIR_PRESENT',os.path.isdir('/mnt/ssd4-backup-ro/Tailor_1/photo'))
           PY
+          test -d /mnt/ssd4-backup-ro/Tailor_1/photo
+          if test -e "$N/Shared"; then stat -c 'Shared already present: %F mode=%a' "$N/Shared"; else echo SHARED_DEST_AVAILABLE; fi
           REMOTE
+          ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$W/truenas-known-hosts" -o HostKeyAlgorithms=ssh-ed25519 -o ConnectTimeout=8 truenas_admin@192.168.0.205 'sudo -n true && sudo -n test -d /mnt/MediaPool4TB/Immich/.ssd4-content-stage-2164 && echo TRUENAS_LOCAL_STAGE_ACCESS_OK; command -v python3; command -v systemd-run' || true
