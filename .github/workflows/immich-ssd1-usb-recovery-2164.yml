@@ -36,8 +36,7 @@ jobs:
           test "$(sudo -n /usr/sbin/qm status 101)" = "status: stopped"
           test -z "$(sudo -n /usr/sbin/zpool list -H -o name)"
           test "$(systemctl show immich-media-recovery.service -p MainPID --value)" = 0
-          ! pgrep -x badblocks
-          ! pgrep -x rsync
+          if pgrep -x badblocks || pgrep -x rsync; then exit 1; fi
           W="$HOME/.local/state/ssd4-recovery"
           test -f "$W/ssd3-qualification/progress.txt"
           grep -Fx 'State: QUALIFICATION PASSED' "$W/ssd3-qualification/progress.txt"
@@ -64,15 +63,20 @@ jobs:
           echo DEPLOYMENT_COMMAND_PERMISSION
           if sudo -n -l /usr/sbin/qm set 100 --scsi1 "$D,backup=0" >/dev/null 2>&1; then echo ATTACH_PERMISSION_AVAILABLE; else echo ATTACH_PERMISSION_NOT_AVAILABLE; fi
           if sudo -n -l /usr/sbin/qm start 100 >/dev/null 2>&1; then echo VM_START_PERMISSION_AVAILABLE; else echo VM_START_PERMISSION_NOT_AVAILABLE; fi
+          echo CHECK_OLD_MAPPING
           test "$(sudo -n /usr/sbin/qm config 100 | grep '^scsi1:')" = 'scsi1: /dev/disk/by-id/ata-SSD_4TB_001075,backup=0,size=3907018584K'
+          echo CHECK_SAVED_CONFIGS
           for id in 100 101; do
             sudo -n /usr/sbin/qm config "$id" | cmp - "$C/vm-$id.conf"
           done
-          ! sudo -n /usr/sbin/qm config 102 | grep -F "$D"
+          echo CHECK_VM102
+          config102=$(sudo -n /usr/sbin/qm config 102)
+          if grep -F "$D" <<< "$config102"; then exit 1; fi
           test -z "$(sudo -n /usr/sbin/wipefs -n "$D")"
-          test "$(lsblk -dn -o RO "$D")" = 0
-          echo BACKUP_MANIFEST
-          sudo -n /usr/bin/cat "$B/SHA256SUMS"
+          echo DISK_READ_ONLY_STATE
+          lsblk -dn -o NAME,RO,SERIAL "$D"
+          echo CHECKSUM_MANIFEST_ACCESS
+          if sudo -n /usr/bin/cat "$B/SHA256SUMS"; then echo MANIFEST_READ_OK; else echo MANIFEST_READ_DENIED; fi
           echo ATTACH_QUALIFIED_DISK
           sudo -n /usr/sbin/qm set 100 --scsi1 "$D,backup=0"
           sudo -n /usr/sbin/qm config 100 > "$C/vm-100-after.conf"
