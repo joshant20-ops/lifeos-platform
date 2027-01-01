@@ -12,15 +12,29 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Current media transfer ETA and read-only USB inventory
+      - name: Read-only scan scope, existing inventory and guest share access
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
           W="$HOME/.local/state/ssd4-recovery"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          date -Is
-          systemctl --user show immich-synology-media-v3 -p Id -p SubState -p Result -p MainPID
-          tr '\r' '\n' < "$W/nas-restore-media.log" | grep -E 'MEDIA_|[0-9]+%|rsync error|FAILED_LINE' | tail -3 || true
-          df -h "$W/new-nfs" /mnt/synology
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'lsblk -d -o NAME,RO,SIZE,MODEL,SERIAL,TRAN; lsblk -o NAME,RO,SIZE,FSTYPE,MOUNTPOINTS'
+          systemctl --user show immich-synology-media-v3 -p SubState -p Result -p MainPID
+          tr '\r' '\n' < "$W/nas-restore-media.log" | grep -E 'MEDIA_|[0-9]+%|rsync error|FAILED_LINE' | tail -2 || true
+          echo '=== Synology accessible NFS exports ==='
+          timeout 10 showmount -e 192.168.0.202 || true
+          echo '=== Existing inventory files ==='
+          sudo -n bash -c 'find /var/lib/immich-recovery -maxdepth 1 -type f \( -name "*sizes*" -o -name "*snapshot*" \) -printf "%s %TY-%Tm-%Td %TH:%TM %p\n"'
+          echo '=== Existing homes root directory list ==='
+          sudo -n ls -1 -- /mnt/synology
+          echo '=== Existing guest share access and USB devices ==='
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          test "$(hostname -s)" = TowerPC
+          lsblk -d -o NAME,SIZE,MODEL,SERIAL,TRAN | grep -v nbd
+          echo '=== Guest mount and maintenance hold ==='
+          qm status 101
+          qm guest exec 101 -- /bin/bash -c 'test ! -e /etc/immich-recovery/allow-start && ! systemctl is-active --quiet docker.service && echo MAINTENANCE_HOLD_ACTIVE; findmnt -M /mnt/synology -o SOURCE,TARGET,FSTYPE || true; if mountpoint -q /mnt/synology; then df -h /mnt/synology; ls -d /mnt/synology/*/ | wc -l; fi; if command -v smbclient >/dev/null && test -f /root/.smbcredentials_synology; then timeout 15 smbclient -g -L //192.168.0.202 -A /root/.smbcredentials_synology 2>/dev/null | grep "^Disk|" | cut -d"|" -f2 || true; fi'
+          echo '=== Existing local inventory filenames ==='
+          find /home/joshan -maxdepth 1 -type f \( -name 'nas-sizes*' -o -name 'nas-snapshot*' -o -name 'synology-sha1*' \) -printf '%s %p\n'
+          REMOTE
