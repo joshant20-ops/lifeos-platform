@@ -12,35 +12,45 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Verify copy progress and inspect stopped Immich VM live configuration
+      - name: Read-only inspection of actual stopped Immich guest disk
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
-          W="$HOME/.local/state/ssd4-recovery"
-          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          systemctl --user show immich-synology-restore-v2 immich-ssd1-stage-v2 -p Id -p SubState -p Result -p MainPID
-          for l in "$W/nas-restore.log" "$W/ssd1-restore.log"; do
-            echo "== $(basename "$l") =="
-            if test -f "$l"; then
-              tr '\r' '\n' < "$l" | grep -E 'COPY_|CHECKSUM_VERIFIED|[0-9]+%|rsync error|FAILED_LINE' | tail -4 || true
-            fi
-          done
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
           set -Eeuo pipefail
           test "$(hostname -s)" = TowerPC
           test "$(qm status 101)" = 'status: stopped'
-          echo '=== VM storage and network ==='
-          qm config 101 | grep -E '^(name|virtio[0-9]+|scsi[0-9]+|ide[0-9]+|sata[0-9]+|net[0-9]+|agent|onboot|boot):'
           FILE=$(pvesm path local:101/vm-101-disk-1.qcow2)
-          echo "LIVE_DISK=$FILE"
-          test -f "$FILE"
-          qemu-img info "$FILE"
-          getent hosts truenas.lan
-          echo '=== Available space ==='
-          df -h /var/lib/vz /mnt/immich-backup
-          echo '=== NBD state ==='
-          lsblk -o NAME,SIZE,RO,TYPE,MOUNTPOINTS | grep -E 'nbd|NAME' || true
-          echo '=== Backup image availability ==='
-          find /mnt/immich-backup/Immich-VM-Recovery-20261229-053852 -maxdepth 3 -name 'vm-101-disk-1.qcow2' -printf '%s bytes %p\n'
+          test "$FILE" = /var/lib/vz/images/101/vm-101-disk-1.qcow2
+          test "$(cat /sys/class/block/nbd15/size)" = 0
+          test ! -e /sys/class/block/nbd15/pid
+          M=$(mktemp -d /mnt/immich-live-inspect.XXXXXX)
+          cleanup() {
+            if mountpoint -q "$M"; then umount "$M"; fi
+            if test -e /sys/class/block/nbd15/pid; then qemu-nbd --disconnect /dev/nbd15; fi
+            rmdir "$M"
+          }
+          trap cleanup EXIT
+          qemu-nbd --read-only --format=qcow2 --connect=/dev/nbd15 "$FILE"
+          udevadm settle --timeout=10
+          lsblk -o NAME,RO,SIZE,FSTYPE /dev/nbd15
+          test "$(blockdev --getro /dev/nbd15)" = 1
+          test "$(blkid -s TYPE -o value /dev/nbd15p2)" = ext4
+          mount -t ext4 -o ro,noload /dev/nbd15p2 "$M"
+          test -f "$M/etc/fstab"
+          echo '=== Guest fstab ==='
+          grep -Ev '^[[:space:]]*(#|$)' "$M/etc/fstab"
+          echo '=== Guest storage configuration (nonsecret paths only) ==='
+          grep -E '^(UPLOAD_LOCATION|DB_DATA_LOCATION|IMMICH_VERSION)=' "$M/opt/immich/.env"
+          grep -E '(/data|/import-synology|restart:|image:)' "$M/opt/immich/docker-compose.yml"
+          echo '=== Docker and Immich boot units ==='
+          find "$M/etc/systemd/system" -maxdepth 3 \( -iname '*docker*' -o -iname '*immich*' -o -iname '*containerd*' \) -printf '%P -> %l\n'
+          echo '=== Network configuration ==='
+          grep -hE '^(auto |allow-hotplug |iface |[[:space:]]+address |[[:space:]]+gateway )' "$M/etc/network/interfaces" "$M/etc/network/interfaces.d/"* 2>/dev/null || true
+          echo '=== DB metadata ==='
+          test -f "$M/opt/immich/postgres/PG_VERSION" && cat "$M/opt/immich/postgres/PG_VERSION"
+          du -sh "$M/opt/immich/postgres"
+          echo '=== Root filesystem state ==='
+          dumpe2fs -h /dev/nbd15p2 2>/dev/null | grep -E 'Filesystem state:|Filesystem features:|Last mount time:|Last write time:'
           REMOTE
