@@ -51,7 +51,9 @@ jobs:
           P=$(lsblk -nr -b -o NAME,TYPE,FSTYPE,SIZE "$N" | awk '$2=="part" && $3=="ext4" && $4>5368709120 {print "/dev/"$1}')
           test -n "$P"
           test "$(printf '%s\n' "$P" | wc -l)" = 1
-          test "$(lsblk -dn -o RO "$P")" = 1
+          echo "ROOT_CANDIDATE=$P"
+          test "$(lsblk -dn -o RO "$P" | xargs)" = 1
+          echo MOUNT_READ_ONLY
           sudo -n /usr/bin/mount -t ext4 -o ro,noload "$P" "$M"
           findmnt -n -o SOURCE,OPTIONS -M "$M" | grep -E '(^|,)ro(,|$)| ro,'
           echo ORIGINAL_FSTAB_NFS_MOUNTS
