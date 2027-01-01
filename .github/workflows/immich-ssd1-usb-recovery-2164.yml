@@ -45,7 +45,7 @@ jobs:
           B=/mnt/immich-backup/Immich-VM-Recovery-20261229-053852
           test "$(findmnt -n -o SOURCE -M /mnt/immich-backup)" = "$(readlink -f /dev/disk/by-id/ata-WDC_WD1005FBYZ-01YCBB2_WD-WMC6M0H9UJ18-part1)"
           if test -d "$B"; then
-            find "$B" -maxdepth 3 -type f -printf '%P %s bytes\n' | head -30
+            sudo -n /usr/bin/find "$B" -maxdepth 3 -type f -printf '%P %s bytes\n' | head -30
           else
             echo BACKUP_DIRECTORY_MISSING
           fi
