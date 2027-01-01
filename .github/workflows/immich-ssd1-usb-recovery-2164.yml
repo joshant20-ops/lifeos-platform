@@ -12,53 +12,72 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Pause migration safely and inspect VM101 before startup
+      - name: Authorize VM101 NFS mount and inspect original Immich configuration
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
           W="$HOME/.local/state/ssd4-recovery"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          date -Is
-          test "$(findmnt -n -t nfs4 -o SOURCE -M "$W/new-nfs")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
-          systemctl --user show immich-synology-homes-v4 immich-synology-shared-queue immich-synology-media-v3 -p Id -p SubState -p Result
-          systemctl --user stop immich-synology-shared-queue
-          systemctl --user stop immich-synology-homes-v4
           test "$(systemctl --user show immich-synology-homes-v4 -p MainPID --value)" = 0
           test "$(systemctl --user show immich-synology-shared-queue -p MainPID --value)" = 0
-          echo NAS_QUEUE_PAUSED
-          grep -aE '^(HOME_MEDIA_|LOCAL_REUSED_|WAITING_)' "$W/homes-media-restore.log" | tail -12
-          echo "=== Shared job launcher and guest access ==="
-          grep -nE 'ssh|qm guest|nfs|midclt|guest|systemd-run' "$W/shared-photo-queue.sh" | grep -v -Ei 'password|secret|token'
+          python3 - "$W" <<'PY'
+          import json,pathlib,shlex,subprocess,sys
+          w=pathlib.Path(sys.argv[1])
+          ssh=["ssh","-T","-i",str(w/"truenas-immich-recovery"),"-o","IdentitiesOnly=yes","-o","BatchMode=yes","-o","StrictHostKeyChecking=yes","-o","HostKeyAlgorithms=ssh-ed25519","-o","UserKnownHostsFile="+str(w/"truenas-known-hosts"),"-o","ConnectTimeout=8","truenas_admin@192.168.0.205"]
+          def call(*args):return json.loads(subprocess.check_output(ssh+[shlex.join(["midclt","call",*args])],text=True))
+          shares=call("sharing.nfs.query")
+          byid={x["id"]:x for x in shares}
+          new=byid[2]
+          assert new["path"]=="/mnt/MediaPool4TB/Immich" and new["enabled"] and not new["ro"] and not new["networks"]
+          old_hosts=set(new["hosts"])
+          assert old_hosts in ({"192.168.0.201","192.168.0.203"},{"192.168.0.201","192.168.0.203","192.168.0.81"})
+          desired=old_hosts|{"192.168.0.81"}
+          if desired!=old_hosts:call("sharing.nfs.update","2",json.dumps({"hosts":sorted(desired)}))
+          after={x["id"]:x for x in call("sharing.nfs.query")}
+          assert set(after[2]["hosts"])==desired and after[2]["path"]==new["path"]
+          assert all(x==after.get(i) for i,x in byid.items() if i!=2)
+          print("Verified new NFS hosts:",sorted(desired))
+          print("Other exports unchanged")
+          PY
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
           set -eu
-          test "$(hostname -s)" = TowerPC
-          qm status 100
-          qm status 101
-          qm guest exec 101 --timeout 50 -- /bin/bash -c '
+          test "$(qm status 101)" = 'status: running'
+          script=$(cat <<'GUEST'
           set -eu
-          echo "=== Guest state ==="
-          hostname -s
-          ip -4 -brief addr
-          for s in docker.service docker.socket immich.service immich-shared-photo-copy.service; do systemctl show "$s" -p Id -p ActiveState -p SubState -p MainPID -p Result; done
-          if systemctl is-active --quiet immich-shared-photo-copy; then systemctl stop immich-shared-photo-copy; fi
-          echo "=== Holds ==="
-          ls -ld /etc/immich-recovery /etc/systemd/system/docker.service.d /etc/systemd/system/docker.socket.d /etc/systemd/system/immich.service.d
-          ls -l /etc/immich-recovery
-          for s in docker.service docker.socket immich.service; do systemctl show "$s" -p DropInPaths -p Conditions -p RequiresMountsFor; done
-          echo "=== Mounts ==="
-          findmnt -rn -t nfs,nfs4,cifs -o SOURCE,TARGET,OPTIONS
-          grep -E "[[:space:]]/mnt/immich[[:space:]]" /etc/fstab
-          getent ahostsv4 truenas.lan | head -1
-          echo "=== Compose topology and local disk ==="
-          df -h / /opt/immich/postgres
+          test "$(hostname -s)" = ImmichDebian12VM
+          test "$(systemctl is-active docker.service)" = inactive
+          test ! -e /etc/immich-recovery/allow-start
+          ip -4 -o addr show enp6s18 | grep -q '192.168.0.81/24'
+          if ! mountpoint -q /mnt/immich; then mount /mnt/immich; fi
+          test "$(findmnt -n -t nfs4 -o SOURCE -M /mnt/immich)" = 'truenas.lan:/mnt/MediaPool4TB/Immich' || test "$(findmnt -n -t nfs4 -o SOURCE -M /mnt/immich)" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
+          echo '=== New mounted dataset ==='
+          findmnt -n -o SOURCE,TARGET,FSTYPE,OPTIONS -M /mnt/immich
+          df -h /mnt/immich /
+          find /mnt/immich -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort
+          echo '=== Recovered SSD1 top-level structure ==='
+          find /mnt/immich/recovery-ssd1 -maxdepth 2 -type d -printf '%P\n' | cut -d/ -f1 | sort -u | head -20
+          echo '=== Existing Docker objects (offline) ==='
+          python3 - <<'PY'
+          import json,pathlib
+          for p in pathlib.Path('/var/lib/docker/containers').glob('*/config.v2.json'):
+              j=json.loads(p.read_text());h=json.loads((p.parent/'hostconfig.json').read_text())
+              print({'name':j.get('Name'),'image':j.get('Config',{}).get('Image'),'image_id':j.get('Image'),'running':j.get('State',{}).get('Running'),'restart':h.get('RestartPolicy'),'mounts':[(v.get('Source'),v.get('Destination'),v.get('RW')) for v in j.get('MountPoints',{}).values()]})
+          PY
+          echo '=== Docker daemon options ==='
+          command -v dockerd
+          dockerd --help | grep -E 'restore|live-restore|data-root'
+          echo '=== Immich service definitions ==='
+          systemctl cat immich.service
+          cat /etc/systemd/system/docker.service.d/99-immich-recovery-hold.conf
+          echo '=== Compose service and mount layout ==='
           cd /opt/immich
-          ls -lah docker-compose.yml .env
-          grep -E "^[[:space:]]*(image:|container_name:|restart:|ports:|volumes:|depends_on:|[[:space:]]*-[[:space:]]*(\${UPLOAD_LOCATION}|\${DB_DATA_LOCATION}|/mnt/immich|[0-9]+:[0-9]+))" docker-compose.yml || true
-          grep -E "^(UPLOAD_LOCATION|DB_DATA_LOCATION|IMMICH_VERSION|TZ)=" .env
-          du -sh postgres
-          find /etc/systemd/system -maxdepth 3 -type f -name "*immich*" -printf "%p\n"
-          '
+          grep -E '^  [a-z][a-z0-9_-]+:|^[[:space:]]+- [^ ]+:/|^[[:space:]]+user:|^[[:space:]]+image:|^[[:space:]]+container_name:' docker-compose.yml
+          echo '=== PostgreSQL tooling ==='
+          command -v psql postgres podman ctr runc || true
+          ls -d /usr/lib/postgresql/* 2>/dev/null || true
+          GUEST
+          )
+          result=$(qm guest exec 101 --timeout 65 -- /bin/bash -c "$script")
+          printf '%s\n' "$result" | python3 -c 'import json,sys; j=json.load(sys.stdin); print(j.get("out-data","")); print(j.get("err-data","")); assert j.get("exitcode")==0'
           REMOTE
-          echo "=== TrueNAS current authorized clients ==="
-          ssh -T -i "$W/truenas-immich-recovery" -o BatchMode=yes -o IdentitiesOnly=yes -o UserKnownHostsFile="$W/truenas-known-hosts" -o StrictHostKeyChecking=yes -o ConnectTimeout=8 truenas_admin@192.168.0.205 'sudo -n midclt call sharing.nfs.query' | python3 -c 'import json,sys; print([{k:x.get(k) for k in ("id","path","hosts","networks","enabled","ro","maproot_user","maproot_group")} for x in json.load(sys.stdin)])'
