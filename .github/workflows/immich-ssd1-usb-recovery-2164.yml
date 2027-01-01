@@ -1,4 +1,4 @@
-name: Inspect verified retirement audit (#2164)
+name: Prepare and test exact shared media verification batch (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,51 +8,109 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  inspect:
+  verify:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 4
+    timeout-minutes: 5
     steps:
-      - name: Verify private manifest and accessible deletion scope
+      - name: Prepare a limited read-only exact hash and decode test
         shell: bash
         run: |
           set -Eeuo pipefail
           W="$HOME/.local/state/ssd4-recovery"
+          curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/ping
+          echo
+          python3 - <<'PY' | ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@TowerPC.Tailor 'sudo -n bash -c "umask 077; cat > /var/lib/immich-recovery/ssd4-backup-index/shared-nas-matches-2164.jsonl.partial && mv /var/lib/immich-recovery/ssd4-backup-index/shared-nas-matches-2164.jsonl.partial /var/lib/immich-recovery/ssd4-backup-index/shared-nas-matches-2164.jsonl"'
+          import json
+          with open('/mnt/synology/Joshan/.immich-recovery-2164/nas-matches.jsonl') as f:
+              for line in f:
+                  if json.loads(line)['scope']=='shared-photo': print(line.strip())
+          PY
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@TowerPC.Tailor 'sudo -n bash -s' <<'TOWER'
           set -Eeuo pipefail
+          test "$(qm status 101)" = 'status: stopped'
+          B=/var/lib/immich-recovery/ssd4-backup-index
+          D=/dev/disk/by-id/ata-P3-2TB_9P50427000681
+          test "$(blockdev --getro "$D")" = 1
+          test "$(blockdev --getro "$D-part1")" = 1
+          test "$(readlink -f "$(findmnt -n -o SOURCE /mnt/ssd4-backup-ro)")" = "$(readlink -f "$D-part1")"
           P=/home/joshan/.local/state/ssd4-recovery/new-nfs
           test "$(findmnt -n -o SOURCE "$P")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
-          D="$P/.native-migration-2164/restore-helper/retirement-audit-v1"
-          echo STATUS
-          cat "$D/status"
-          if [ -s "$D/live-candidates.dat" ]; then
-            python3 - "$D/live-candidates.dat" <<'PY'
-          import sys,json,collections
-          rows=[json.loads(x) for x in open(sys.argv[1],'rb').read().split(b'\0') if x.strip()]
-          print('ACTIVE_SHARED_DERIVATIVE_REFERENCES',len(rows))
-          print('TYPES',dict(collections.Counter(x['type'] for x in rows)))
+          R="$P/.native-migration-2164/restore-helper/retirement-audit-v1"
+          install -d -m 0750 -o 568 -g 568 "$R/decode-test"
+          python3 - "$B" "$R" <<'PY'
+          import os,sys,json,base64,sqlite3,re
+          from pathlib import Path
+          b,r=map(Path,sys.argv[1:])
+          db=sqlite3.connect('file:'+str(b/'backup-sha256.sqlite')+'?mode=ro',uri=True)
+          d={}
+          for size,digest in db.execute("SELECT size,sha256 FROM files WHERE status='OK'"):
+              h=digest.hex() if isinstance(digest,bytes) else str(digest)
+              d[(int(size),h.lower())]=True
+          rows={}
+          for l in (b/'shared-nas-matches-2164.jsonl').open():
+              m=json.loads(l); rel=base64.b64decode(m['relative_b64'],validate=True).decode('utf-8','strict')
+              if rel.startswith('/') or any(x in ('','.','..','@eaDir') for x in rel.split('/')):continue
+              h=m['sha256'].lower()
+              if not re.fullmatch('[0-9a-f]{64}',h) or (int(m['size']),h) not in d:continue
+              rows[rel]=m
+          print('SHARED_BACKUP_HASH_MATCHES',len(rows))
+          sel=[]
+          for x in (r/'live-candidates.dat').read_bytes().split(b'\0'):
+              if not x:continue
+              a=json.loads(x)
+              if a['type']!='IMAGE' or not a['original'].startswith('/import-synology/'):continue
+              rel=a['original'][len('/import-synology/'):]
+              if rel in rows:sel.append({'asset':a,'source':rows[rel]})
+          print('EXACT_PATH_CANDIDATES',len(sel))
+          out=r/'decode-test'/'input.json'
+          out.write_text(json.dumps(sel[:100]))
+          os.chown(out,568,568); os.chmod(out,0o600)
+          print('TEST_BATCH',min(100,len(sel)))
           PY
-          fi
-          if [ -f "$D/tools" ]; then cat "$D/tools"; fi
-          if grep -Fxq FAILED "$D/status"; then
-            python3 - "$D/detail.log" <<'PY'
-          import sys
-          s=open(sys.argv[1]).read().lower()
-          for x in ('column','relation','permission denied','syntax error','fatal','error'):print(x,s.count(x))
-          PY
-          fi
           TOWER
-          echo SHARED_PHOTO_ACCESS
-          findmnt -rn -t nfs,nfs4,cifs -o SOURCE,TARGET | grep -E '192\.168\.0\.202:|//192\.168\.0\.202/' || true
           ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'python3 -' <<'PY'
           import json,subprocess
           def mid(*a):return json.loads(subprocess.check_output(["midclt","call",*a],stderr=subprocess.PIPE))
-          j=mid("core.get_jobs",'[["id","=",1677]]')[0]
-          print("AUDIT_JOB",j["state"])
-          n="immich-retirement-audit-2164"
-          if any(x["name"]==n for x in mid("app.query")):
-              for m,a in [("app.stop",[n]),("app.delete",[n,json.dumps({"remove_images":False,"remove_ix_volumes":False,"force_remove_ix_volumes":False})])]:
-                  p=subprocess.run(["midclt","call","-job",m,*a],capture_output=True)
-                  print(m,p.returncode)
-                  assert p.returncode==0
-          print("NATIVE_STATE",mid("app.get_instance","immich")["state"])
+          assert mid("app.get_instance","immich")["state"]=="RUNNING"
+          n="immich-retirement-decode-2164"
+          assert not any(x["name"]==n for x in mid("app.query"))
+          js=r'''
+          const fs=require('fs'), crypto=require('crypto'), cp=require('child_process');
+          const path=require('path');
+          function status(s){fs.writeFileSync('/result/status',s,{mode:0o600});}
+          function safe(p,root){
+            if(typeof p!=='string'||!p.startsWith(root+'/')||path.normalize(p)!==p||fs.realpathSync(p)!==p)throw Error('unsafe path');
+            const s=fs.statSync(p);if(!s.isFile()||s.size===0)throw Error('not nonempty regular file');return s;
+          }
+          function decode(p){
+            const x=cp.spawnSync('ffmpeg',['-nostdin','-v','error','-xerror','-threads','1','-i',p,'-map','0:v:0','-frames:v','1','-f','null','-'],{stdio:'ignore',timeout:20000});
+            if(x.status!==0)throw Error('decode failed');
+          }
+          function hash(p){const h=crypto.createHash('sha256'),fd=fs.openSync(p,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW);try{const buf=Buffer.alloc(1048576);let n;while((n=fs.readSync(fd,buf,0,buf.length,null))>0)h.update(buf.subarray(0,n));}finally{fs.closeSync(fd);}return h.digest('hex');}
+          status('RUNNING');
+          const inputs=JSON.parse(fs.readFileSync('/result/input.json','utf8'));
+          if(cp.spawnSync('ffmpeg',['-version'],{stdio:'ignore'}).status!==0){status('NO_DECODER');process.exit(1);}
+          let passed=0,failed=0;const results=[];
+          for(const r of inputs){try{
+            const p=r.asset.original;const s=safe(p,'/import-synology');
+            if(s.size!==Number(r.source.size)||hash(p)!==r.source.sha256.toLowerCase())throw Error('hash mismatch');
+            decode(p);
+            for(const t of ['thumbnail','preview']){
+              const a=r.asset.files.filter(x=>x.type===t);if(a.length!==1)throw Error('ambiguous derivative');
+              let q=a[0].path;if(!q.startsWith('/'))q='/data/'+q;
+              safe(q,'/data/thumbs');decode(q);
+            }
+            const z=fs.statSync(p);if(z.size!==s.size||z.mtimeMs!==s.mtimeMs||z.ctimeMs!==s.ctimeMs||z.ino!==s.ino)throw Error('changed');
+            results.push(r);passed++;
+          }catch(e){failed++;}}
+          fs.writeFileSync('/result/verified-dry-run.json',JSON.stringify(results),{mode:0o600});
+          fs.writeFileSync('/result/counts.json',JSON.stringify({tested:inputs.length,passed,failed}),{mode:0o600});
+          status('COMPLETE');
+          setTimeout(()=>{},600000);
+          '''
+          root="/mnt/MediaPool4TB/Immich/.native-migration-2164/restore-helper/retirement-audit-v1/decode-test"
+          spec={"services":{"audit":{"image":"ghcr.io/immich-app/immich-server:v4.0.1@sha256:f77527b0defb6cb2a031913d654664096258383d80888cae77c15661b9593907","pull_policy":"never","user":"568:568","entrypoint":["node","-e"],"command":[js.replace("$","$$")],"network_mode":"none","cap_drop":["ALL"],"security_opt":["no-new-privileges:true"],"mem_limit":"1g","cpus":1,"restart":"no","volumes":[root+":/result:rw","/mnt/MediaPool4TB/ImmichNativeStage2164/library:/data:ro","/mnt/MediaPool4TB/ImmichNativeStage2164/Shared:/import-synology:ro"]}}}
+          p=subprocess.run(["midclt","call","app.create",json.dumps({"app_name":n,"custom_app":True,"custom_compose_config":spec})],capture_output=True,text=True)
+          if p.returncode: print("CREATE_FAILED");raise SystemExit(1)
+          print("DECODE_JOB",p.stdout.strip())
           PY
