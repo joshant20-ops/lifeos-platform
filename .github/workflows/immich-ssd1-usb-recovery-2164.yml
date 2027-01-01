@@ -12,7 +12,7 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 5
     steps:
-      - name: Prepare empty native Apps pool without touching existing Immich data
+      - name: Verify Apps pool setup and inspect actual container template
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -20,37 +20,20 @@ jobs:
           W="$HOME/.local/state/ssd4-recovery"
           ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'bash -s' <<'NAS'
           set -Eeuo pipefail
-          echo ==== NATIVE APP PARAMETERS ====
-          python3 - <<'PY'
-          import json,subprocess
-          def mid(*a): return json.loads(subprocess.check_output(['midclt','call',*a]))
-          d=mid('catalog.get_app_details','immich','{"train":"community"}')
-          v=d['versions'][d['latest_version']]
-          def walk(q,level=0):
-              s=q['schema']
-              p={k:s[k] for k in ('type','default','required','show_if','immutable','min','max') if k in s}
-              if 'enum' in s and len(s['enum'])<30:p['enum']=[x.get('value') for x in s['enum']]
-              print('  '*level+q.get('variable','?'),json.dumps(p)[:1000])
-              for a in s.get('attrs',[]):walk(a,level+1)
-              for a in s.get('items',[]):walk(a,level+1)
-          for q in v['schema']['questions']:
-              if q['variable'] in ('immich','run_as','resources'):walk(q)
-          print('DEFAULT TOP-LEVEL',list(v.get('values',{})))
-          print('DEFAULT STORAGE',json.dumps(v.get('values',{}).get('storage',{}))[:3000])
-          m=mid('core.get_methods')
-          for k in sorted(m):
-              if k in ('docker.update','pool.snapshot.create','pool.snapshot.clone','app.create','app.update','app.stop','app.start','filesystem.setacl','filesystem.setperm','filesystem.chown') or ('app.' in k and any(x in k for x in ('exec','console','container','backup'))):
-                  print('API', k, json.dumps(m[k].get('accepts',[]))[:1600])
-          assert subprocess.check_output(['midclt','call','system.version']).decode().strip()=='TrueNAS-SCALE-24.10.2.4'
-          p=mid('pool.query','[["name","=","MediaPool4TB"]]')
-          assert len(p)==1 and p[0]['healthy'] and p[0]['free']>2*1024**4
-          assert mid('app.query')==[]
-          cfg=mid('docker.config')
-          assert cfg['pool'] in (None,'MediaPool4TB')
-          if cfg['pool'] is None:
-              print('APPS_POOL_PREPARATION_JOB',mid('docker.update',json.dumps({'pool':'MediaPool4TB','enable_image_updates':cfg['enable_image_updates'],'nvidia':cfg['nvidia']})))
-          else: print('APPS_POOL_ALREADY_CONFIGURED')
-          PY
+          echo ==== APPS POOL JOB ====
+          midclt call core.get_jobs '[["id","=",1461]]' | python3 -c 'import json,sys; d=json.load(sys.stdin); print([{k:x.get(k) for k in ("id","state","progress","error")} for x in d])'
+          midclt call docker.config | python3 -c 'import json,sys; d=json.load(sys.stdin); print({k:d.get(k) for k in ("pool","dataset","nvidia")})'
+          midclt call docker.status || true
+          echo ==== APP CATALOG TEMPLATE ====
+          C=/var/run/middleware/ix-apps/catalogs/trains/community/immich/1.16.0
+          find "$C" -maxdepth 2 -type f -print | head -25
+          for f in "$C"/templates/docker-compose.yaml "$C"/templates/docker-compose.yml; do
+            if test -r "$f"; then grep -nE 'pgvecto|vectorchord|POSTGRES|DB_|storage|/data|/cache|additional_env|additional_storage|depends_on|service|mount_path' "$f" | head -120; fi
+          done
+          echo ==== APP ACCESS ====
+          docker ps --format '{{.Names}}' 2>&1 | head -5 || true
+          echo ==== SNAPSHOT API ====
+          midclt call core.get_methods | python3 -c 'import json,sys; j=json.load(sys.stdin); print([(k,j[k].get("accepts",[])) for k in j if k in ("zfs.snapshot.create","zfs.snapshot.clone","pool.snapshot.create","pool.snapshot.clone")])'
+          echo ==== DATASET ACL ====
+          midclt call filesystem.getacl /mnt/MediaPool4TB/Immich | python3 -c 'import json,sys; d=json.load(sys.stdin); print({k:d.get(k) for k in ("acltype","uid","gid","trivial")})'
           NAS
-          echo ==== EXISTING APP SERVICE CHECK ====
-          curl -fsS --max-time 8 http://192.168.0.81:2283/api/server/ping; echo
