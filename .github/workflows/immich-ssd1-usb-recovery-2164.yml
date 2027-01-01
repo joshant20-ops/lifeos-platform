@@ -12,77 +12,18 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Inventory photo and video candidates in mixed shares without copying documents
+      - name: Verify expanded media queue and mixed share inventory
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
           W="$HOME/.local/state/ssd4-recovery"
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
-          set -Eeuo pipefail
-          test "$(hostname -s)" = TowerPC
-          script=$(cat <<'GUEST'
-          set -Eeuo pipefail
-          umask 077
-          test ! -e /etc/immich-recovery/allow-start
-          ! systemctl is-active --quiet docker.service
-          W=/var/lib/immich-recovery
-          test -s "$W/shared-photo-inventory.complete"
-          test -f /root/.smbcredentials_synology
-          cat > "$W/mixed-share-inventory.sh" <<'SCAN'
-          #!/bin/bash
-          set -Eeuo pipefail
-          umask 077
-          W=/var/lib/immich-recovery
-          exec >> "$W/mixed-share-inventory.log" 2>&1
-          test ! -e /etc/immich-recovery/allow-start
-          ! systemctl is-active --quiet docker.service
-          for share in Houses 'System Reports' music; do
-            name=$(printf '%s' "$share" | tr ' ' '_')
-            m="/mnt/synology-mixed-ro/$name"
-            mkdir -p "$m"
-            if mountpoint -q "$m"; then echo "UNEXPECTED_MOUNT $share"; continue; fi
-            if ! mount -t cifs "//192.168.0.202/$share" "$m" -o credentials=/root/.smbcredentials_synology,ro,nosuid,nodev,noexec,vers=3.0; then echo "SHARE_UNAVAILABLE $share"; continue; fi
-            if ! findmnt -n -o OPTIONS -M "$m" | grep -Eq '(^|,)ro(,|$)'; then umount "$m"; exit 1; fi
-            python3 - "$m" "$share" <<'PY'
-          import os, stat, sys, pathlib, collections
-          root,share=sys.argv[1:]
-          allowed=set("avif bmp gif heic heif jp2 j2k jfif jpeg jpg jpe insp jxl mpo png psd raw rw2 svg tif tiff webp 3gp 3gpp avi flv m4v mkv mts m2ts m2t ts mp4 insv mpg mpe mpeg mxf mov webm wmv arw cr2 cr3 dng nef nrw orf pef raf sr2 srf srw x3f 3fr erf kdc dcr mef mos mrw rwl iiq bay ciff crw".split())
-          errors=0
-          def err(e):
-              global errors
-              errors+=1
-          counts=collections.Counter()
-          total=0
-          for d,dirs,files in os.walk(root,followlinks=False,onerror=err):
-              dirs[:]=[x for x in dirs if not x.startswith(".") and x not in ("@eaDir","@tmp","#recycle") and not os.path.islink(os.path.join(d,x))]
-              for f in files:
-                  ext=pathlib.Path(f).suffix.lower().lstrip(".")
-                  if f.startswith(".") or ext not in allowed: continue
-                  try:
-                      s=os.stat(os.path.join(d,f),follow_symlinks=False)
-                      if not stat.S_ISREG(s.st_mode): continue
-                      counts[ext]+=1
-                      total+=s.st_size
-                  except OSError:
-                      errors+=1
-          print(f"{share}: {sum(counts.values())} photo/video extension candidates, {total/2**30:.3f} GiB, errors={errors}; extensions={dict(counts)}")
-          PY
-            umount "$m"
-          done
-          echo MIXED_SHARE_INVENTORY_COMPLETE
-          SCAN
-          chmod 700 "$W/mixed-share-inventory.sh"
-          bash -n "$W/mixed-share-inventory.sh"
-          test "$(systemctl show immich-mixed-share-inventory -p MainPID --value)" = 0
-          systemd-run --unit=immich-mixed-share-inventory --property=Nice=19 --property=RemainAfterExit=yes /bin/bash "$W/mixed-share-inventory.sh"
-          sleep 3
-          systemctl show immich-mixed-share-inventory -p SubState -p Result
-          tail -10 "$W/mixed-share-inventory.log"
-          GUEST
-          )
-          result=$(qm guest exec 101 --timeout 45 -- /bin/bash -c "$script")
-          printf '%s\n' "$result"
-          python3 -c 'import json,sys; assert json.load(sys.stdin).get("exitcode")==0' <<< "$result"
-          REMOTE
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          echo "===== TRANSFER QUEUE ====="
+          systemctl --user show immich-synology-media-v3 immich-synology-homes-v4 immich-synology-shared-queue -p Id -p SubState -p Result
+          tr '\r' '\n' < "$W/nas-restore-media.log" | tail -1
+          echo
+          df -h "$W/new-nfs"
+          echo "===== MIXED SHARE INVENTORY ====="
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n qm guest exec 101 --timeout 25 -- /bin/bash -c "systemctl show immich-mixed-share-inventory -p SubState -p Result; cat /var/lib/immich-recovery/mixed-share-inventory.log"'
           
