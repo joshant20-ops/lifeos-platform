@@ -12,7 +12,7 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Determine safe legacy asset mapping without exposing new private account media
+      - name: Check shared legacy original bytes and prepare guarded service startup
         shell: bash
         run: |
           set -eu
@@ -21,46 +21,54 @@ jobs:
           set -eu
           script=$(cat <<'GUEST'
           set -Eeuo pipefail
+          test "$(hostname -s)" = ImmichDebian12VM
           test "$(systemctl is-active docker)" = inactive
-          W=/var/lib/immich-recovery
+          test ! -e /etc/immich-recovery/allow-start
           test "$(findmnt -n -t nfs4 -o SOURCE -M /mnt/immich)" = 'truenas.lan:/mnt/MediaPool4TB/Immich'
-          echo '=== Managed restore state ==='
+          W=/var/lib/immich-recovery
+          echo '=== Managed recovery ==='
           systemctl show immich-managed-media-restore -p SubState -p Result
-          tail -c 320 "$W/managed-media-restore.log"
-          echo
+          tail -c 400 "$W/managed-media-restore.log"; echo
+          echo '=== Verify deterministic sample of legacy external originals ==='
           python3 - <<'PY'
-          import json,pathlib,collections,os,stat
+          import pathlib,json,hashlib,os,stat
           w=pathlib.Path('/var/lib/immich-recovery/pg-audit')
-          root=pathlib.Path('/mnt/immich')
-          rows=[j for j in map(json.loads,(w/'assets.jsonl').open()) if not j['deleted']]
-          c=collections.Counter(); shape=collections.Counter()
-          roots={
-              'SSD1 recovered':root/'recovery-ssd1/library/upload',
-              'SSD4 shared':root/'Shared',
-              'current Joshan':root/'import-synology/Joshan',
-              'current Joshan Photos':root/'import-synology/Joshan/Photos',
-              'existing legacy import':root/'import-synology',
-          }
-          for j in rows:
-              p=pathlib.PurePosixPath(j['path']);parts=p.parts
-              if not p.is_absolute() or len(parts)<3 or parts[1]!='import-synology':c['unexpected path']+=1;continue
-              rel=pathlib.PurePosixPath(*parts[2:])
-              assert '..' not in rel.parts
-              a=rel.parts[0]
-              shape['year' if a.isdigit() and len(a)==4 else 'known account' if a in ('Joshan','Arpana','Preanka','Bharat','admin') else 'Photos' if a=='Photos' else 'other directory']+=1
-              c['checksum bytes '+str(len(bytes.fromhex(j['checksum'])))]+=1
-              for label,base in roots.items():
-                  if label=='existing legacy import' and rel.parts[0] in ('Arpana','Bharat','Preanka'):continue
-                  q=base/rel
-                  try:
-                      if stat.S_ISREG(q.stat(follow_symlinks=False).st_mode):c[label]+=1
-                  except OSError:pass
-          print('Legacy path patterns:',dict(shape))
-          print('Exact relative-path candidates (not yet checksum verified):',dict(c))
-          print('Legacy assets:',len(rows))
+          root=pathlib.Path('/mnt/immich/Shared')
+          assert root.resolve()==root and root.is_dir()
+          rows=[]
+          for j in map(json.loads,(w/'assets.jsonl').open()):
+              if j['deleted']:continue
+              p=pathlib.PurePosixPath(j['path'])
+              if p.parts[:2]!=('/','import-synology') or '..' in p.parts:continue
+              rel=pathlib.Path(*p.parts[2:]);a=root/rel
+              try:
+                  s=a.stat(follow_symlinks=False)
+                  if stat.S_ISREG(s.st_mode) and 0<s.st_size<=16*1024*1024:rows.append((rel,j['checksum'],s.st_size))
+              except OSError:pass
+          rows.sort(key=lambda r:str(r[0]))
+          sample=[rows[(len(rows)-1)*i//31] for i in range(32)]
+          good=0;total=0
+          for rel,h,n in sample:
+              p=root/rel
+              assert p.resolve()==p
+              with p.open('rb') as f:a=os.fstat(f.fileno());d=hashlib.file_digest(f,'sha1').hexdigest();z=os.fstat(f.fileno())
+              assert (a.st_size,a.st_mtime_ns,a.st_ctime_ns)==(z.st_size,z.st_mtime_ns,z.st_ctime_ns)
+              good+=d==h;total+=n
+          print('Legacy sample:',good,'/',len(sample),'checksum matches, bytes',total)
+          assert good==len(sample)
+          (w/'legacy-sample-ok.json').write_text(json.dumps({'matched':good,'sample':len(sample),'bytes':total})+'\n')
+          PY
+          echo '=== Existing container runtime and port ==='
+          python3 - <<'PY'
+          import json,pathlib
+          for p in pathlib.Path('/var/lib/docker/containers').glob('*/config.v2.json'):
+              j=json.loads(p.read_text());h=json.loads((p.parent/'hostconfig.json').read_text())
+              if j.get('Name')=='/immich_server':
+                  print('Server published ports',h.get('PortBindings'));print('Privileged',h.get('Privileged'),'User',j.get('Config',{}).get('User'))
+                  assert not h.get('Privileged')
           PY
           GUEST
           )
-          result=$(qm guest exec 101 --timeout 100 -- /bin/bash -c "$script")
+          result=$(qm guest exec 101 --timeout 110 -- /bin/bash -c "$script")
           printf '%s\n' "$result" | python3 -c 'import json,sys; j=json.load(sys.stdin); print(j.get("out-data","")); print(j.get("err-data","")); assert j.get("exitcode")==0'
           REMOTE
