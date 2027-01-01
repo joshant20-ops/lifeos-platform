@@ -1,4 +1,4 @@
-name: Check migration compatibility and cancel obsolete image timer (#2164)
+name: Inspect safe database rehearsal prerequisites (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -12,45 +12,30 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 4
     steps:
-      - name: Verify installed app and permitted database access
+      - name: Verify source layout and supported custom app schema
         shell: bash
         run: |
           set -Eeuo pipefail
-          test "$(hostname -s)" = Docker
           W="$HOME/.local/state/ssd4-recovery"
-          curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/ping
-          echo
-          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
-          systemctl --user stop immich-native-image-retry-2164.timer
-          echo IMAGE_TIMER_CANCELLED
           ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'bash -s' <<'NAS'
           set -Eeuo pipefail
-          midclt call app.config immich | python3 -c '
-          import json,sys
-          a=json.load(sys.stdin)
-          def walk(x,p=""):
-            if isinstance(x,dict):
-              for k,v in x.items(): walk(v,p+"."+k)
-            elif isinstance(x,list):
-              for i,v in enumerate(x): walk(v,p+"."+str(i))
-            elif not any(s in p.lower() for s in ("password","secret","token","credential","key","url","env")):
-              print("CONFIG",p,x if isinstance(x,(bool,int)) or p.rsplit(".",1)[-1] in ("type","host_path","mount_path","postgres_image","postgres_version","image_selector","image","timezone","storage_type") else "[set]")
-          walk(a)
-          '
-          midclt call app.get_instance immich | python3 -c 'import json,sys; a=json.load(sys.stdin); w=a.get("active_workloads",{}); print("INSTANCE_KEYS",list(a),"WORKLOAD_KEYS",list(w)); print("CONTAINER_DETAILS",w.get("container_details",[]))'
-          midclt call app.container_console_choices immich | python3 -c 'import json,sys; print("CONSOLE_CHOICES",json.load(sys.stdin))'
-          midclt call app.image.query | python3 -c 'import json,sys; a=json.load(sys.stdin); print("IMAGE_KEYS",list(a[0]) if a else []); print("IMMICH_IMAGES",[(x.get("tags",x.get("repo_tags")), x.get("id")) for x in a if "immich-app" in str(x.get("tags",x.get("repo_tags",[])))])'
-          if sudo -n true >/dev/null 2>&1; then echo SUDO_AVAILABLE; else echo SUDO_REQUIRES_INTERACTIVE_AUTH; fi
-          if docker ps --format '{{.Names}}' >/dev/null 2>&1; then echo DOCKER_ACCESS_AVAILABLE; else echo DOCKER_ACCESS_UNAVAILABLE; fi
-          for p in /mnt/MediaPool4TB/ImmichNativeStage2164 /mnt/MediaPool4TB/ImmichNativeStage2164/library /mnt/MediaPool4TB/ImmichNativeStage2164/Shared /mnt/.ix-apps/app_mounts/immich/postgres_data /mnt/MediaPool4TB/Immich/.native-migration-2164/restore-helper; do stat -c '%n %a %u:%g' "$p" 2>/dev/null || echo "NOT_VISIBLE $p"; done
+          midclt call core.get_methods | python3 -c 'import json,sys; a=json.load(sys.stdin); print("CREATE_SCHEMA",a["app.create"]["accepts"]); print("UPDATE_SCHEMA",a["app.update"]["accepts"]); print("LOG_METHODS",[k for k in a if k.startswith("app.") and "log" in k])'
+          midclt call app.config immich | python3 -c 'import json,sys; a=json.load(sys.stdin); print("IMMICH_KEYS",list(a.get("immich",{}))); print("STORAGE_KEYS",list(a.get("storage",{}))); print("POSTGRES_KEYS",list(a.get("postgres",{}))); print("ENV_KEYS",[list(x) for x in a.get("immich",{}).get("additional_envs",[])])'
           NAS
-          echo NATIVE_VERSION
-          curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/version
-          echo
-          echo NATIVE_ONBOARDING
-          curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/config | python3 -c 'import json,sys; a=json.load(sys.stdin); print({k:v for k,v in a.items() if k in ("isInitialized","isOnboarded","isAdminRegistered","loginPageMessage")})' || true
-          echo REMOTE_ML_PROBE
-          for route in /ping /openapi.json; do
-            if [ "$route" = /ping ]; then curl -fsS --max-time 3 "http://192.168.0.204:3003$route" || true; echo; else curl -fsS --max-time 3 "http://192.168.0.204:3003$route" | python3 -c 'import json,sys; a=json.load(sys.stdin); print("ML_API",a.get("info",{}).get("title"),a.get("info",{}).get("version"),sorted(a.get("paths",{})))' || true; fi
-          done
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@TowerPC.Tailor 'sudo -n bash -s' <<'TOWER'
+          set -Eeuo pipefail
+          P=/home/joshan/.local/state/ssd4-recovery/new-nfs
+          mountpoint -q "$P"
+          findmnt -n -o SOURCE "$P"
+          stat -c '%a %u:%g %s %n' "$P/.native-migration-2164/restore-helper" "$P/.native-migration-2164/restore-helper/source.dump"
+          printf '%s  %s\n' 82f9756c9c82a35903a48820ef21612270d9332060c9f5700dc7674a27bf6008 "$P/.native-migration-2164/restore-helper/source.dump" | sha256sum -c -
+          script=$(cat <<'VM'
+          set -Eeuo pipefail
+          test "$(hostname -s)" = ImmichDebian12VM
+          docker inspect immich_server --format '{{range .Mounts}}{{println .Source .Destination}}{{end}}'
+          docker exec immich_postgres sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT extname,extversion FROM pg_extension ORDER BY extname; SELECT count(*) FROM asset; SELECT count(*) FROM asset WHERE \"originalPath\" LIKE '\''/data/%'\''; SELECT count(*) FROM asset WHERE \"originalPath\" LIKE '\''upload/%'\'';"'
+          VM
+          )
+          result=$(qm guest exec 101 --timeout 60 -- /bin/bash -c "$script")
+          printf '%s\n' "$result" | python3 -c 'import json,sys; a=json.load(sys.stdin); print(a.get("out-data","")); print("GUEST_EXIT",a.get("exitcode")); sys.exit(a.get("exitcode",1))'
+          TOWER
