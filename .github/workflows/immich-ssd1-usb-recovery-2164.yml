@@ -12,51 +12,72 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 6
     steps:
-      - name: Inspect native app pulling and prepare a scoped restore archive
+      - name: Restore final database through isolated app-network database client
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
           W="$HOME/.local/state/ssd4-recovery"
-          echo ==== NATIVE DEPLOYMENT STATUS ====
           ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'bash -s' <<'NAS'
           set -Eeuo pipefail
           python3 - <<'PY'
-          import json,subprocess,yaml
-          def mid(*a):return json.loads(subprocess.check_output(['midclt','call',*a]))
-          j=mid('core.get_jobs','[["id","=",1496]]')[0]
-          # Do not print exception/result/arguments which may contain generated credentials.
-          print('CREATE',j['state'],j.get('progress',{}).get('percent'),str(j.get('progress',{}).get('description',''))[:250])
-          for x in mid('app.query'):
-              print('APP',x.get('name'),x.get('state'),x.get('human_version'))
-              w=x.get('active_workloads',{})
-              print('WORKLOAD_KEYS',list(w))
-              for c in w.get('container_details',[]):
-                  print('CONTAINER', {k:c.get(k) for k in ('service_name','state','image','id')})
-          c=yaml.safe_load(open('/var/run/middleware/ix-apps/catalogs/trains/community/immich/1.16.0/ix_values.yaml'))
-          print('CATALOG_DB', {k:v for k,v in c.get('consts',{}).items() if k in ('db_name','db_user','pgvecto_container_name','base_path')})
-          print('CATALOG_DB_IMAGE',c.get('images',{}).get('vectorchord_18_image'))
-          print('RAM_AVAILABLE_KIB',next(l.strip() for l in open('/proc/meminfo') if l.startswith('MemAvailable:')))
+          import json,subprocess,time
+          def mid(*a):
+              r=subprocess.run(['midclt','call',*a],capture_output=True,text=True)
+              if r.returncode:raise RuntimeError('middleware call failed: '+a[0])
+              return json.loads(r.stdout)
+          for i in range(35):
+              j=mid('core.get_jobs','[["id","=",1496]]')[0]
+              x=next((x for x in mid('app.query') if x.get('name')=='immich'),None)
+              w=x.get('active_workloads',{}) if x else {}
+              cs=w.get('container_details',[])
+              if any(c.get('service_name')=='pgvecto' and str(c.get('state','')).lower()=='running' for c in cs):break
+              if j['state']=='FAILURE':break
+              time.sleep(5)
+          print('NATIVE_JOB',j['state'],j.get('progress',{}).get('percent'))
+          print('APP_STATE',x.get('state') if x else None)
+          print('CONTAINERS',[{k:c.get(k) for k in ('service_name','state','image','id')} for c in cs])
+          # Wait for native postgres to be running; server deliberately skips migrations.
+          assert x and x.get('human_version')=='v4.0.1_1.16.0'
+          assert any(c.get('service_name')=='pgvecto' and str(c.get('state','')).lower()=='running' for c in cs),'Postgres not running'
+          assert all(y.get('name')!='immich-db-migration-2164' for y in mid('app.query'))
+          cfg=mid('app.config','immich')
+          assert cfg['postgres']['image_selector']=='vectorchord_18_image'
+          assert cfg['network']['web_port']['bind_mode']=='exposed'
+          assert any(e.get('name')=='DB_SKIP_MIGRATIONS' and e.get('value')=='true' for e in cfg['immich']['additional_envs'])
+          password=cfg['postgres']['password']
+          assert len(password)>=32
+          image='ghcr.io/immich-app/postgres:18-vectorchord1.5.0@sha256:144a8b17a1ad69b10086b64d5a5a76d360faf40d371f1d9818089329dfa9a122'
+          body=r'''set -Eeuo pipefail
+          umask 077
+          exec > /restore/restore-local.log 2>&1
+          status() { printf '%s\n' "$1" > /restore/status.tmp; mv /restore/status.tmp /restore/status.txt; }
+          trap 'status FAILED; sleep 1800' ERR
+          test ! -e /restore/status.txt
+          status WAITING_FOR_POSTGRES
+          for i in $(seq 1 60); do
+              if pg_isready -q; then break; fi
+              sleep 2
+          done
+          pg_isready -q
+          printf '%s  %s\n' 82f9756c9c82a35903a48820ef21612270d9332060c9f5700dc7674a27bf6008 /restore/source.dump | sha256sum -c -
+          test "$(psql -X -At -v ON_ERROR_STOP=1 -c "SELECT current_database() || ':' || current_user")" = immich:immich
+          test "$(psql -X -At -v ON_ERROR_STOP=1 -c "SELECT current_setting('server_version_num')::int / 10000")" = 18
+          test "$(psql -X -At -v ON_ERROR_STOP=1 -c "SELECT to_regclass('public.asset') IS NULL")" = t
+          test "$(psql -X -At -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM pg_tables WHERE schemaname='public'")" = 0
+          status RESTORING_ATOMICALLY
+          pg_restore --exit-on-error --single-transaction --no-owner --no-acl --dbname=immich /restore/source.dump
+          n=$(psql -X -At -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM public.asset")
+          test "$n" = 23695
+          printf 'VERIFIED_RESTORE\nAsset rows: %s\n' "$n" > /restore/status.tmp
+          mv /restore/status.tmp /restore/status.txt
+          sleep 1800
+          '''
+          compose={'services':{'restore':{'image':image,'user':'999:999','entrypoint':['/bin/bash','-c'],'command':[body],'environment':{'PGHOST':'pgvecto','PGUSER':'immich','PGDATABASE':'immich','PGPASSWORD':password,'PGCONNECT_TIMEOUT':'8'},'volumes':['/mnt/MediaPool4TB/Immich/.native-migration-2164/restore-helper:/restore:rw'],'networks':['immich_target'],'restart':'no','cap_drop':['ALL'],'security_opt':['no-new-privileges:true'],'mem_limit':'1g','cpus':1.0}},'networks':{'immich_target':{'external':True,'name':'ix-immich_default'}}}
+          payload={'custom_app':True,'app_name':'immich-db-migration-2164','custom_compose_config':compose}
+          r=subprocess.run(['midclt','call','app.create',json.dumps(payload)],capture_output=True,text=True)
+          if r.returncode:
+              print((r.stderr+r.stdout).replace(password,'[redacted]')[-1200:]);raise SystemExit(1)
+          print('SCOPED_DATABASE_RESTORE_JOB',int(r.stdout.strip()))
           PY
           NAS
-          echo ==== PRIVATE RESTORE COPY ====
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
-          set -Eeuo pipefail
-          test "$(hostname -s)" = TowerPC
-          test "$(qm status 101)" = 'status: stopped'
-          P=$(findmnt -rn -t nfs,nfs4 -o SOURCE,TARGET | awk '$1=="192.168.0.205:/mnt/MediaPool4TB/Immich" || $1=="truenas.lan:/mnt/MediaPool4TB/Immich" {print $2; exit}')
-          test -n "$P"; mountpoint -q "$P"
-          B="$P/.native-migration-2164/20270101T215635Z/immich-v2.3.1.dump"
-          hash=82f9756c9c82a35903a48820ef21612270d9332060c9f5700dc7674a27bf6008
-          printf '%s  %s\n' "$hash" "$B" | sha256sum -c -
-          D="$P/.native-migration-2164/restore-helper"
-          test ! -e "$D"
-          install -d -m 700 "$D"
-          install -m 400 "$B" "$D/source.dump"
-          cmp "$B" "$D/source.dump"
-          # Scoped, dedicated restore-only copy accessible to an unprivileged database client container.
-          chown 999:999 "$D/source.dump"
-          chown 999:999 "$D"
-          test "$(stat -c '%a:%u:%g' "$D/source.dump")" = 400:999:999
-          echo RESTORE_HELPER_COPY_VERIFIED
-          REMOTE
