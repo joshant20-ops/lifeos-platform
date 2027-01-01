@@ -1,4 +1,4 @@
-name: Verify native database restore before schema upgrade (#2164)
+name: Diagnose native restore helper deployment (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,41 +8,25 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  check:
+  inspect:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 4
+    timeout-minutes: 3
     steps:
-      - name: Confirm restore transaction and validate counts
+      - name: Read deployment error and supported network methods
         shell: bash
         run: |
           set -Eeuo pipefail
           W="$HOME/.local/state/ssd4-recovery"
-          ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'bash -s' <<'NAS'
-          midclt call core.get_jobs '[["id","=",1596]]' | python3 -c 'import json,sys; a=json.load(sys.stdin)[0]; print("RESTORE_JOB",a["state"]); print("JOB_ERROR",bool(a.get("error")))'
-          midclt call app.query | python3 -c 'import json,sys; print("APP_STATES",[(a["name"],a["state"]) for a in json.load(sys.stdin)])'
-          NAS
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@TowerPC.Tailor 'sudo -n bash -s' <<'TOWER'
-          set -Eeuo pipefail
-          test "$(qm status 101)" = 'status: stopped'
-          P=/home/joshan/.local/state/ssd4-recovery/new-nfs
-          test "$(findmnt -n -o SOURCE "$P")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
-          D="$P/.native-migration-2164/restore-helper/final-output"
-          for i in $(seq 1 15); do
-            S=$(cat "$D/status" 2>/dev/null || true)
-            echo "RESTORE_STATUS $S"
-            case "$S" in RESTORE_COMPLETE|FAILED) break;; esac
-            sleep 4
-          done
-          for f in version asset-count user-album-counts; do if [ -f "$D/$f" ]; then echo "$f"; cat "$D/$f"; fi; done
-          if [ "$S" = FAILED ]; then
-            python3 - "$D/detail.log" <<'PY'
-          import sys
-          s=open(sys.argv[1]).read()
-          for x in ["command not found","Permission denied","could not access file","extension","does not exist","unsupported","out of memory","invalid","ERROR","FATAL","connection refused","could not translate host","password authentication failed"]:
-              print("ERROR_CATEGORY",x,s.lower().count(x.lower()))
+          ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'python3 -' <<'PY'
+          import json,subprocess,re
+          def mid(*a): return json.loads(subprocess.check_output(["midclt","call",*a],stderr=subprocess.PIPE))
+          c=mid("app.config","immich")
+          j=mid("core.get_jobs",'[["id","=",1596]]')[0]
+          e=str(j.get("error",""))
+          for s in (c["postgres"]["password"],c.get("redis",{}).get("password")):
+              if s:e=e.replace(s,"[redacted]")
+          print("ERROR",e[:2500])
+          ms=mid("core.get_methods")
+          print("NETWORK_METHODS",[x for x in ms if ("network" in x and ("docker" in x or "app." in x))])
+          print("APP_LIFECYCLE",[(x["name"],x["state"]) for x in mid("app.query")])
           PY
-          fi
-          test "$S" = RESTORE_COMPLETE
-          test "$(cat "$D/asset-count")" = "$(cat "$P/.native-migration-2164/final-cutover-2164/asset-count")"
-          echo RESTORE_COUNT_VERIFIED
-          TOWER
