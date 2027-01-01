@@ -1,4 +1,4 @@
-name: Final quiesced backup and native database restore (#2164)
+name: Verify native database restore before schema upgrade (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,108 +8,41 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  restore:
+  check:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 8
+    timeout-minutes: 4
     steps:
-      - name: Quiesce VM101 and restore only into new native PG18 dataset
+      - name: Confirm restore transaction and validate counts
         shell: bash
         run: |
           set -Eeuo pipefail
           W="$HOME/.local/state/ssd4-recovery"
-          SSH=(ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205)
-          "${SSH[@]}" 'python3 -' <<'PY'
-          import json,subprocess
-          c=json.loads(subprocess.check_output(["midclt","call","app.config","immich"]))
-          assert c["postgres"]["data"]["host_path_config"]["path"]=="/mnt/MediaPool4TB/ImmichNativePG2164"
-          assert c["storage"]["data"]["host_path_config"]["path"]=="/mnt/MediaPool4TB/ImmichNativeStage2164/library"
-          assert c["network"]["web_port"]["bind_mode"]=="exposed"
-          assert c["immich"]["additional_envs"]==[{"name":"DB_SKIP_MIGRATIONS","value":"true"}]
-          a=json.loads(subprocess.check_output(["midclt","call","app.get_instance","immich"]))
-          assert any(x["service_name"]=="pgvecto" and x["state"]=="running" for x in a["active_workloads"]["container_details"])
-          print("TARGET_DATABASE_READY")
-          PY
+          ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'bash -s' <<'NAS'
+          midclt call core.get_jobs '[["id","=",1596]]' | python3 -c 'import json,sys; a=json.load(sys.stdin)[0]; print("RESTORE_JOB",a["state"]); print("JOB_ERROR",bool(a.get("error")))'
+          midclt call app.query | python3 -c 'import json,sys; print("APP_STATES",[(a["name"],a["state"]) for a in json.load(sys.stdin)])'
+          NAS
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@TowerPC.Tailor 'sudo -n bash -s' <<'TOWER'
           set -Eeuo pipefail
-          test "$(hostname -s)" = TowerPC
-          test "$(qm status 101)" = 'status: running'
+          test "$(qm status 101)" = 'status: stopped'
           P=/home/joshan/.local/state/ssd4-recovery/new-nfs
           test "$(findmnt -n -o SOURCE "$P")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
-          D="$P/.native-migration-2164/restore-helper"
-          test "$(cat "$D/rehearsal-output/status")" = RESTORE_COMPLETE
-          test "$(cat "$D/rehearsal-output/asset-count")" = 23695
-          test ! -e "$D/source-final.dump"
-          test ! -e "$D/final-output"
-          script=$(cat <<'VM'
-          set -Eeuo pipefail
-          test "$(hostname -s)" = ImmichDebian12VM
-          /usr/local/sbin/immich-recovery-mount-guard
-          umask 077
-          W=/var/lib/immich-recovery/native-migration-2164
-          B="$W/final-cutover-2164"
-          T=/mnt/immich/.native-migration-2164/final-cutover-2164
-          test ! -e "$B"; test ! -e "$T"
-          install -d -m 700 "$B"
-          trap 'docker start immich_server immich_machine_learning >/dev/null || true' EXIT
-          docker stop -t 35 immich_server immich_machine_learning >/dev/null
-          test "$(docker inspect -f '{{.State.Running}}' immich_server)" = false
-          docker exec immich_postgres sh -c 'pg_dump -Fc --no-owner --no-acl -U "$POSTGRES_USER" -d "$POSTGRES_DB"' > "$B/immich-v2.3.1.dump"
-          docker exec -i immich_postgres pg_restore -l < "$B/immich-v2.3.1.dump" > "$B/archive-toc.txt"
-          test "$(grep -c 'TABLE DATA' "$B/archive-toc.txt")" -gt 10
-          docker exec -i immich_postgres pg_restore -f /dev/null < "$B/immich-v2.3.1.dump"
-          docker exec immich_postgres sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT count(*) FROM asset"' > "$B/asset-count"
-          install -d -m 700 "$T"
-          cp "$B/immich-v2.3.1.dump" "$B/asset-count" "$T/"
-          cmp "$B/immich-v2.3.1.dump" "$T/immich-v2.3.1.dump"
-          sha256sum "$B/immich-v2.3.1.dump" "$T/immich-v2.3.1.dump"
-          cat "$B/asset-count"
-          echo FINAL_CUTOVER_DUMP_VERIFIED
-          trap - EXIT
-          VM
-          )
-          result=$(qm guest exec 101 --timeout 145 -- /bin/bash -c "$script")
-          printf '%s\n' "$result" | python3 -c 'import json,sys; j=json.load(sys.stdin); print(j.get("out-data","")); assert j.get("exitcode")==0'
-          qm shutdown 101 --timeout 75
-          test "$(qm status 101)" = 'status: stopped'
-          echo VM101_QUIESCED_ROLLBACK_PRESERVED
-          T="$P/.native-migration-2164/final-cutover-2164"
-          install -m 0400 -o 999 -g 999 "$T/immich-v2.3.1.dump" "$D/source-final.dump"
-          cmp "$T/immich-v2.3.1.dump" "$D/source-final.dump"
-          install -d -m 0700 -o 999 -g 999 "$D/final-output"
-          cat "$T/asset-count"
-          sha256sum "$D/source-final.dump"
-          TOWER
-          "${SSH[@]}" 'python3 -' <<'PY'
-          import json,subprocess
-          def mid(*a): return json.loads(subprocess.check_output(["midclt","call",*a],stderr=subprocess.PIPE))
-          assert not any(x["name"]=="immich-db-restore-2164" for x in mid("app.query"))
-          c=mid("app.config","immich")
-          assert c["postgres"]["data"]["host_path_config"]["path"]=="/mnt/MediaPool4TB/ImmichNativePG2164"
-          assert c["immich"]["additional_envs"]==[{"name":"DB_SKIP_MIGRATIONS","value":"true"}]
-          root="/mnt/MediaPool4TB/Immich/.native-migration-2164/restore-helper"
-          script=r'''
-          set -Eeuo pipefail
-          umask 077
-          exec > /result/detail.log 2>&1
-          echo STARTING > /result/status
-          trap 'echo FAILED > /result/status; sleep 900' ERR
-          export PGHOST=pgvecto PGPORT=5432 PGCONNECT_TIMEOUT=5
-          for u in postgres immich; do
-            export PGUSER="$u"
-            if psql -X -At -d immich -c 'SELECT current_database()' 2>/dev/null | grep -Fx immich >/dev/null; then break; fi
+          D="$P/.native-migration-2164/restore-helper/final-output"
+          for i in $(seq 1 15); do
+            S=$(cat "$D/status" 2>/dev/null || true)
+            echo "RESTORE_STATUS $S"
+            case "$S" in RESTORE_COMPLETE|FAILED) break;; esac
+            sleep 4
           done
-          test "$(psql -X -At -d immich -c 'SELECT current_database()')" = immich
-          test "$(psql -X -At -d immich -c "SELECT count(*) FROM pg_tables WHERE schemaname='public'")" = 0
-          psql -X -At -d immich -c 'SHOW server_version' > /result/version
-          echo RESTORING > /result/status
-          pg_restore --exit-on-error --single-transaction --no-owner --no-acl -d immich /backup/source.dump
-          psql -X -v ON_ERROR_STOP=1 -At -d immich -c 'SELECT count(*) FROM asset;' > /result/asset-count
-          psql -X -v ON_ERROR_STOP=1 -At -d immich -c 'SELECT count(*) FROM "user"; SELECT count(*) FROM album;' > /result/user-album-counts
-          echo RESTORE_COMPLETE > /result/status
-          sleep 900
-          '''
-          spec={"services":{"restore":{"image":"ghcr.io/immich-app/postgres:18-vectorchord1.5.0@sha256:144a8b17a1ad69b10086b64d5a5a76d360faf40d371f1d9818089329dfa9a122","pull_policy":"never","user":"999:999","entrypoint":["/bin/bash","-c"],"command":[script.replace("$","$$")],"environment":{"PGPASSWORD":c["postgres"]["password"]},"networks":["immich"],"cap_drop":["ALL"],"security_opt":["no-new-privileges:true"],"mem_limit":"768m","cpus":1,"restart":"no","volumes":[root+"/source-final.dump:/backup/source.dump:ro",root+"/final-output:/result:rw"]}},"networks":{"immich":{"external":True,"name":"ix-immich_default"}}}
-          p=subprocess.run(["midclt","call","app.create",json.dumps({"app_name":"immich-db-restore-2164","custom_app":True,"custom_compose_config":spec})],capture_output=True,text=True)
-          if p.returncode: print("RESTORE_HELPER_CREATE_FAILED"); raise SystemExit(1)
-          print("RESTORE_JOB",p.stdout.strip())
+          for f in version asset-count user-album-counts; do if [ -f "$D/$f" ]; then echo "$f"; cat "$D/$f"; fi; done
+          if [ "$S" = FAILED ]; then
+            python3 - "$D/detail.log" <<'PY'
+          import sys
+          s=open(sys.argv[1]).read()
+          for x in ["command not found","Permission denied","could not access file","extension","does not exist","unsupported","out of memory","invalid","ERROR","FATAL","connection refused","could not translate host","password authentication failed"]:
+              print("ERROR_CATEGORY",x,s.lower().count(x.lower()))
           PY
+          fi
+          test "$S" = RESTORE_COMPLETE
+          test "$(cat "$D/asset-count")" = "$(cat "$P/.native-migration-2164/final-cutover-2164/asset-count")"
+          echo RESTORE_COUNT_VERIFIED
+          TOWER
