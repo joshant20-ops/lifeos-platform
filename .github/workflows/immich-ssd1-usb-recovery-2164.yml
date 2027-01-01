@@ -1,4 +1,4 @@
-name: Audit migrated database and media paths after upgrade (#2164)
+name: Verify migrated active media and engineering GPU availability (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,77 +8,63 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  audit:
+  verify:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 5
     steps:
-      - name: Launch read-only audit and check engineering ML endpoint
+      - name: Verify migrated counts and clean up temporary database helpers
         shell: bash
         run: |
           set -Eeuo pipefail
           W="$HOME/.local/state/ssd4-recovery"
-          curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/ping
-          echo
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@TowerPC.Tailor 'sudo -n bash -s' <<'TOWER'
           set -Eeuo pipefail
-          test "$(qm status 101)" = 'status: stopped'
           P=/home/joshan/.local/state/ssd4-recovery/new-nfs
+          test "$(qm status 101)" = 'status: stopped'
           test "$(findmnt -n -o SOURCE "$P")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
-          D="$P/.native-migration-2164/restore-helper"
-          test ! -e "$D/audit-output"
-          install -d -m 0700 -o 999 -g 999 "$D/audit-output"
-          echo ENGINEERING_VM
-          qm status 102
-          qm config 102 | grep -E '^(hostpci[0-9]+|name):' || true
+          D="$P/.native-migration-2164/restore-helper/audit-output"
+          for i in $(seq 1 12); do
+            S=$(cat "$D/status" 2>/dev/null || true)
+            echo "AUDIT_STATUS $S"
+            case "$S" in AUDIT_COMPLETE|FAILED) break;; esac
+            sleep 3
+          done
+          if [ "$S" = FAILED ]; then
+            python3 - "$D/detail.log" <<'PY'
+          import sys
+          s=open(sys.argv[1]).read()
+          for x in ["column","does not exist","ERROR","FATAL","Permission denied","password authentication failed"]:
+              print("ERROR_CATEGORY",x,s.lower().count(x.lower()))
+          PY
+          fi
+          for f in db-counts media-counts; do if [ -f "$D/$f" ]; then echo "$f"; cat "$D/$f"; fi; done
+          echo HOST_GPU
+          lspci -nn | grep -Ei 'VGA compatible|3D controller|Display controller' || true
+          echo HOST_GPU_DEVICES
+          ls -d /dev/dri /dev/nvidia* 2>/dev/null || true
           TOWER
           ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'python3 -' <<'PY'
           import json,subprocess
           def mid(*a): return json.loads(subprocess.check_output(["midclt","call",*a],stderr=subprocess.PIPE))
-          c=mid("app.config","immich")
-          assert c["postgres"]["data"]["host_path_config"]["path"]=="/mnt/MediaPool4TB/ImmichNativePG2164"
-          assert c["immich"]["additional_envs"]==[]
-          assert not any(x["name"]=="immich-postcutover-audit-2164" for x in mid("app.query"))
-          root="/mnt/MediaPool4TB/Immich/.native-migration-2164/restore-helper"
-          script=r'''
-          set -Eeuo pipefail
-          umask 077
-          exec > /result/detail.log 2>&1
-          echo STARTING > /result/status
-          trap 'echo FAILED > /result/status; sleep 900' ERR
-          export PGHOST=pgvecto PGPORT=5432 PGCONNECT_TIMEOUT=5 PGOPTIONS="-c default_transaction_read_only=on"
-          for u in postgres immich; do
-            export PGUSER="$u"
-            if psql -X -At -d immich -c 'SELECT current_database()' 2>/dev/null | grep -Fx immich >/dev/null; then break; fi
-          done
-          test "$(psql -X -At -d immich -c 'SHOW transaction_read_only')" = on
-          psql -X -v ON_ERROR_STOP=1 -At -d immich -c 'SELECT count(*) FROM asset; SELECT count(*) FROM "user"; SELECT count(*) FROM album;' > /result/db-counts
-          psql -X -v ON_ERROR_STOP=1 -At -0 -d immich -c "SELECT (CASE WHEN \"deletedAt\" IS NULL THEN 'A' ELSE 'D' END)||\"originalPath\" FROM asset" > /tmp/pathlist
-          active=0 deleted=0 active_ok=0 deleted_ok=0 active_missing=0 deleted_missing=0 other=0 sample_ok=0 sample_failed=0
-          while IFS= read -r -d '' record; do
-            cls="${record:0:1}"; p="${record:1}"
-            if [ "$cls" = A ]; then active=$((active+1)); else deleted=$((deleted+1)); fi
-            case "$p" in /data/*|/import-synology/*)
-                if [ -f "$p" ] && [ -r "$p" ]; then
-                  if [ "$cls" = A ]; then
-                    active_ok=$((active_ok+1))
-                    if ((active_ok % 200 == 1)); then if head -c 4096 -- "$p" >/dev/null 2>&1; then sample_ok=$((sample_ok+1)); else sample_failed=$((sample_failed+1)); fi; fi
-                  else deleted_ok=$((deleted_ok+1)); fi
-                else
-                  if [ "$cls" = A ]; then active_missing=$((active_missing+1)); else deleted_missing=$((deleted_missing+1)); fi
-                fi;;
-              *) other=$((other+1));;
-            esac
-          done < /tmp/pathlist
-          rm /tmp/pathlist
-          printf 'ACTIVE=%s\nDELETED=%s\nACTIVE_READABLE=%s\nDELETED_READABLE=%s\nACTIVE_MISSING=%s\nDELETED_MISSING=%s\nOTHER=%s\nSAMPLE_READ_OK=%s\nSAMPLE_READ_FAILED=%s\n' "$active" "$deleted" "$active_ok" "$deleted_ok" "$active_missing" "$deleted_missing" "$other" "$sample_ok" "$sample_failed" > /result/media-counts
-          echo AUDIT_COMPLETE > /result/status
-          sleep 900
-          '''
-          spec={"services":{"audit":{"image":"ghcr.io/immich-app/postgres:18-vectorchord1.5.0@sha256:144a8b17a1ad69b10086b64d5a5a76d360faf40d371f1d9818089329dfa9a122","pull_policy":"never","user":"999:568","entrypoint":["/bin/bash","-c"],"command":[script.replace("$","$$")],"environment":{"PGPASSWORD":c["postgres"]["password"]},"networks":["immich"],"cap_drop":["ALL"],"security_opt":["no-new-privileges:true"],"mem_limit":"512m","cpus":1,"restart":"no","volumes":[root+"/audit-output:/result:rw","/mnt/MediaPool4TB/ImmichNativeStage2164/library:/data:ro","/mnt/MediaPool4TB/ImmichNativeStage2164/Shared:/import-synology:ro"]}},"networks":{"immich":{"external":True,"name":"ix-internal-immich-immich-net"}}}
-          p=subprocess.run(["midclt","call","app.create",json.dumps({"app_name":"immich-postcutover-audit-2164","custom_app":True,"custom_compose_config":spec})],capture_output=True,text=True)
-          if p.returncode: print("AUDIT_HELPER_CREATE_FAILED"); raise SystemExit(1)
-          print("AUDIT_JOB",p.stdout.strip())
+          j=mid("core.get_jobs",'[["id","=",1619]]')[0]
+          print("AUDIT_JOB_STATE",j["state"])
+          a=mid("app.get_instance","immich")
+          print("NATIVE_STATE",a["state"], [(x["service_name"],x["state"]) for x in a["active_workloads"]["container_details"]])
+          assert any(x["service_name"]=="server" and x["state"]=="running" for x in a["active_workloads"]["container_details"])
+          for n in ("immich-postcutover-audit-2164","immich-db-rehearsal-2164"):
+              a=[x for x in mid("app.query") if x["name"]==n]
+              if not a: continue
+              if a[0]["state"]!="STOPPED":
+                  p=subprocess.run(["midclt","call","-job","app.stop",n],capture_output=True)
+                  assert p.returncode==0
+              p=subprocess.run(["midclt","call","-job","app.delete",n,json.dumps({"remove_images":False,"remove_ix_volumes":False,"force_remove_ix_volumes":False})],capture_output=True)
+              print("CLEANUP",n,p.returncode)
+              assert p.returncode==0
+          print("AVAILABLE_MEMORY_KIB",next(l.split()[1] for l in open("/proc/meminfo") if l.startswith("MemAvailable:")))
           PY
-          echo REMOTE_ML_CHECK
-          if curl -fsS --max-time 4 http://192.168.0.204:3003/ping; then echo; else echo ML_ENDPOINT_UNAVAILABLE; fi
-          if ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 joshan@192.168.0.204 'hostname -s; command -v nvidia-smi >/dev/null && nvidia-smi --query-gpu=name,memory.total --format=csv,noheader; docker ps --format "{{.Image}} {{.Ports}}" 2>/dev/null | grep -i immich || true'; then echo ENGINEERING_SSH_REACHABLE; else echo ENGINEERING_SSH_UNAVAILABLE; fi
+          echo ENGINEER_GPU
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 joshan@192.168.0.204 'hostname -s; lspci -nn 2>/dev/null | grep -Ei "VGA compatible|3D controller|Display controller" || true; ls -d /dev/dri /dev/nvidia* 2>/dev/null || true; command -v nvidia-smi || true; command -v docker || true; docker info --format "{{json .Runtimes}}" 2>/dev/null || true; ss -lnt | awk '"'"'$4 ~ /:3003$/ {print $4}'"'"'' || true
+          echo API
+          curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/ping
+          echo
+          curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/config | python3 -c 'import json,sys; a=json.load(sys.stdin); print("INITIALIZED",a.get("isInitialized"),"ONBOARDED",a.get("isOnboarded"))'
