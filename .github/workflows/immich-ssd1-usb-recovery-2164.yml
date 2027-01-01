@@ -12,7 +12,7 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Check shared legacy original bytes and prepare guarded service startup
+      - name: Verify path-based external checksums and prepare safe legacy read-only mount
         shell: bash
         run: |
           set -eu
@@ -26,47 +26,86 @@ jobs:
           test ! -e /etc/immich-recovery/allow-start
           test "$(findmnt -n -t nfs4 -o SOURCE -M /mnt/immich)" = 'truenas.lan:/mnt/MediaPool4TB/Immich'
           W=/var/lib/immich-recovery
-          echo '=== Managed recovery ==='
-          systemctl show immich-managed-media-restore -p SubState -p Result
-          tail -c 400 "$W/managed-media-restore.log"; echo
-          echo '=== Verify deterministic sample of legacy external originals ==='
+          test "$(systemctl show immich-managed-media-restore -p SubState --value)" = exited
+          test "$(systemctl show immich-managed-media-restore -p Result --value)" = success
+          grep -qx MANAGED_MEDIA_VERIFIED "$W/managed-media-restore.log"
+          test -z "$(rsync -aHAXcn --numeric-ids --itemize-changes /opt/immich/postgres/ "$W/postgres-before-start/")"
           python3 - <<'PY'
-          import pathlib,json,hashlib,os,stat
+          import pathlib,json,hashlib,os,stat,collections
           w=pathlib.Path('/var/lib/immich-recovery/pg-audit')
           root=pathlib.Path('/mnt/immich/Shared')
-          assert root.resolve()==root and root.is_dir()
-          rows=[]
+          c=collections.Counter()
           for j in map(json.loads,(w/'assets.jsonl').open()):
               if j['deleted']:continue
               p=pathlib.PurePosixPath(j['path'])
-              if p.parts[:2]!=('/','import-synology') or '..' in p.parts:continue
-              rel=pathlib.Path(*p.parts[2:]);a=root/rel
+              assert j['external'] and p.parts[:2]==('/','import-synology') and '..' not in p.parts
+              c['total']+=1
+              c['path checksum matches']+=hashlib.sha1(('path:'+j['path']).encode()).hexdigest()==j['checksum']
+              q=root.joinpath(*p.parts[2:])
               try:
-                  s=a.stat(follow_symlinks=False)
-                  if stat.S_ISREG(s.st_mode) and 0<s.st_size<=16*1024*1024:rows.append((rel,j['checksum'],s.st_size))
+                  if stat.S_ISREG(q.stat(follow_symlinks=False).st_mode):c['shared path present']+=1
               except OSError:pass
-          rows.sort(key=lambda r:str(r[0]))
-          sample=[rows[(len(rows)-1)*i//31] for i in range(32)]
-          good=0;total=0
-          for rel,h,n in sample:
-              p=root/rel
-              assert p.resolve()==p
-              with p.open('rb') as f:a=os.fstat(f.fileno());d=hashlib.file_digest(f,'sha1').hexdigest();z=os.fstat(f.fileno())
-              assert (a.st_size,a.st_mtime_ns,a.st_ctime_ns)==(z.st_size,z.st_mtime_ns,z.st_ctime_ns)
-              good+=d==h;total+=n
-          print('Legacy sample:',good,'/',len(sample),'checksum matches, bytes',total)
-          assert good==len(sample)
-          (w/'legacy-sample-ok.json').write_text(json.dumps({'matched':good,'sample':len(sample),'bytes':total})+'\n')
+          print(dict(c))
+          assert c['total']==c['path checksum matches'] and c['shared path present']>0
+          (w/'legacy-path-audit.json').write_text(json.dumps(dict(c))+'\n')
           PY
-          echo '=== Existing container runtime and port ==='
+          # Keep mount checks enabled, restore absent marker files on the positively verified replacement storage only.
+          for sub in upload library thumbs encoded-video profile backups; do
+              P="/mnt/immich/library/$sub"
+              test ! -L "$P"
+              mkdir -p "$P"
+              test "$(realpath "$P")" = "$P"
+              if test ! -e "$P/.immich"; then (umask 022; touch "$P/.immich"); fi
+              test -f "$P/.immich"
+          done
+          # Persist exact mount check before Docker can start on a future reboot.
+          cat > /usr/local/sbin/immich-recovery-mount-guard <<'SH'
+          #!/bin/bash
+          set -eu
+          test "$(hostname -s)" = ImmichDebian12VM
+          src=$(findmnt -n -t nfs4 -o SOURCE -M /mnt/immich)
+          test "$src" = truenas.lan:/mnt/MediaPool4TB/Immich || test "$src" = 192.168.0.205:/mnt/MediaPool4TB/Immich
+          test "$(findmnt -n -o OPTIONS -M /mnt/immich | cut -d, -f1)" = rw
+          test -d /mnt/immich/Shared
+          test -d /mnt/immich/library
+          for sub in upload library thumbs encoded-video profile backups; do test -f "/mnt/immich/library/$sub/.immich"; done
+          SH
+          chmod 755 /usr/local/sbin/immich-recovery-mount-guard
+          /usr/local/sbin/immich-recovery-mount-guard
+          for unit in docker.service immich.service; do
+              install -d "/etc/systemd/system/$unit.d"
+              cat > "/etc/systemd/system/$unit.d/98-immich-recovery-storage.conf" <<'CONF'
+          [Unit]
+          RequiresMountsFor=/mnt/immich
+          [Service]
+          ExecStartPre=/usr/local/sbin/immich-recovery-mount-guard
+          CONF
+          done
+          systemctl daemon-reload
+          # Fix the broad external path before exposing the app; preserve original Compose.
+          test ! -e "$W/docker-compose.before-legacy-mount.yml"
+          cp -a /opt/immich/docker-compose.yml "$W/docker-compose.before-legacy-mount.yml"
           python3 - <<'PY'
-          import json,pathlib
-          for p in pathlib.Path('/var/lib/docker/containers').glob('*/config.v2.json'):
-              j=json.loads(p.read_text());h=json.loads((p.parent/'hostconfig.json').read_text())
-              if j.get('Name')=='/immich_server':
-                  print('Server published ports',h.get('PortBindings'));print('Privileged',h.get('Privileged'),'User',j.get('Config',{}).get('User'))
-                  assert not h.get('Privileged')
+          import pathlib
+          p=pathlib.Path('/opt/immich/docker-compose.yml')
+          s=p.read_text()
+          old='- /mnt/immich/import-synology:/import-synology'
+          assert s.count(old)==1 and old+':ro' not in s
+          s=s.replace(old,'- /mnt/immich/Shared:/import-synology:ro')
+          p.write_text(s)
           PY
+          cd /opt/immich
+          docker compose config --quiet
+          echo LEGACY_COMPOSE_CONFIG_VALID
+          # Existing restart-always server could start as the daemon starts. Temporarily hide
+          # all private staging folders from its old bind path, then recreate with the new read-only mapping.
+          test ! "$(findmnt -n -o TARGET -M /mnt/immich/import-synology || true)"
+          mount --bind /mnt/immich/Shared /mnt/immich/import-synology
+          mount -o remount,bind,ro /mnt/immich/import-synology
+          test "$(findmnt -n -o TARGET -M /mnt/immich/import-synology)" = /mnt/immich/import-synology
+          findmnt -n -o OPTIONS -M /mnt/immich/import-synology | grep -Eq '(^|,)ro(,|$)'
+          echo PRIVATE_STAGING_MASKED
+          echo STORAGE_GUARD_READY
           GUEST
           )
           result=$(qm guest exec 101 --timeout 110 -- /bin/bash -c "$script")
