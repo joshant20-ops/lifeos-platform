@@ -1,4 +1,4 @@
-name: TrueNAS authorized guest inspection (#2164)
+name: Restricted replacement Immich NFS share (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,37 +8,51 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  inspect:
+  create:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Check delegated SSH, existing privileges, pool, NFS, dataset ownership
+      - name: Create only new verified dataset share with explicit recovery client hosts
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
+          umask 077
           W="$HOME/.local/state/ssd4-recovery"
           H=192.168.0.205
           test "$(ssh-keygen -lf "$W/truenas-known-hosts" | awk '{print $2}')" = 'SHA256:DTPgZ6RMxRJg7KWwdM9iJXoIrjImjWJ9bpnFwkXreUw'
-          ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 "truenas_admin@$H" 'bash -s' <<'REMOTE'
-          set -Eeuo pipefail
-          test "$(hostname -s)" = truenas
-          test "$(id -un)" = truenas_admin
-          echo AUTHENTICATED_SSH_OK
-          id
-          if sudo -n true 2>/dev/null; then echo ADMIN_SUDO_AVAILABLE; P=(sudo -n); else echo ADMIN_SUDO_NOT_AVAILABLE; P=(); fi
-          echo SYSTEM_VERSION
-          "${P[@]}" midclt call system.version || true
-          echo POOLS
-          "${P[@]}" midclt call pool.query '[]' '{"select":["id","name","status","path","guid"]}' || true
-          echo NFS_SHARES
-          "${P[@]}" midclt call sharing.nfs.query '[]' '{"select":["id","path","enabled","hosts","networks","ro","maproot_user","maproot_group","mapall_user","mapall_group","security"]}' || true
-          echo NFS_SERVICE
-          "${P[@]}" midclt call service.query '[["service","=","nfs"]]' '{"select":["service","state","enable"]}' || true
-          echo DATASET_PERMISSIONS
-          stat -c '%U %G %a %n' /mnt/MediaPool4TB /mnt/MediaPool4TB/Immich || true
-          "${P[@]}" zpool status MediaPool4TB || true
-          "${P[@]}" zfs list -r MediaPool4TB || true
-          echo ADDRESS_MODE
-          "${P[@]}" midclt call interface.query '[]' '{"select":["name","ipv4_dhcp","aliases"]}' || true
-          REMOTE
+          ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 "truenas_admin@$H" 'python3 -' <<'PY' | tee "$W/new-nfs-share.log"
+          import json, subprocess as s
+          def call(method,*args):
+              return json.loads(s.check_output(["midclt","call",method,*[json.dumps(x) for x in args]],text=True))
+          assert s.check_output(["hostname","-s"],text=True).strip()=="truenas"
+          assert s.check_output(["id","-un"],text=True).strip()=="truenas_admin"
+          pools=call("pool.query")
+          p=next(x for x in pools if x["name"]=="MediaPool4TB")
+          assert p["guid"]=="10674766702986106650" and p["status"]=="ONLINE"
+          assert len(p["topology"]["data"])==1 and p["topology"]["data"][0]["disk"]=="sda"
+          old=next(x for x in pools if x["name"]=="MediaPool")
+          assert old["status"]=="OFFLINE"
+          path="/mnt/MediaPool4TB/Immich"
+          ds=call("pool.dataset.query",[["id","=","MediaPool4TB/Immich"]])
+          assert len(ds)==1 and ds[0]["mountpoint"]==path
+          shares=call("sharing.nfs.query")
+          originals=[x for x in shares if x.get("path")=="/mnt/MediaPool/Immich"]
+          assert len(originals)==1
+          expected_hosts={"192.168.0.201","192.168.0.203"}
+          existing=[x for x in shares if x.get("path")==path]
+          if not existing:
+              data={"path":path,"comment":"Immich replacement - restricted recovery clients","hosts":sorted(expected_hosts),"networks":[],"ro":False,"maproot_user":"root","maproot_group":"root","enabled":True}
+              print("CREATING_NEW_RESTRICTED_SHARE",flush=True)
+              call("sharing.nfs.create",data)
+          shares2=call("sharing.nfs.query")
+          new=[x for x in shares2 if x.get("path")==path]
+          assert len(new)==1
+          n=new[0]
+          assert set(n["hosts"])==expected_hosts and not n["networks"] and n["enabled"] and not n["ro"]
+          assert n["maproot_user"]=="root" and n["maproot_group"]=="root"
+          assert [x for x in shares2 if x.get("path")=="/mnt/MediaPool/Immich"]==originals
+          print("NFS_SHARE_VERIFIED",json.dumps({k:n[k] for k in ("id","path","hosts","networks","enabled","ro","maproot_user","maproot_group")}))
+          print("NFS_SERVICE",call("service.query",[["service","=","nfs"]],{"select":["service","state","enable"]}))
+          print("OLD_SHARE_PRESERVED")
+          PY
