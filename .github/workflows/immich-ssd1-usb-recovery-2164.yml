@@ -1,4 +1,4 @@
-name: Read-only Immich system backup inspection (#2164)
+name: Immich backup configuration preflight (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -64,5 +64,17 @@ jobs:
               sudo -n /usr/bin/find "$M/$d" -xdev -maxdepth 4 -type f \( -name 'docker-compose.yml' -o -name 'compose.yml' -o -name 'docker-compose.yaml' -o -name 'compose.yaml' \) -printf '%P\n' | sed "s|^|/$d/|"
             fi
           done
+          echo SAFE_COMPOSE_ENV_FIELDS
+          if sudo -n /usr/bin/test -f "$M/opt/immich/.env"; then
+            sudo -n /usr/bin/cat "$M/opt/immich/.env" | python3 -c 'import sys,re; allowed={"UPLOAD_LOCATION","DB_DATA_LOCATION","IMMICH_VERSION"}; [print(k+"="+v) for line in sys.stdin for k,sep,v in [line.strip().partition("=")] if sep and k in allowed and re.fullmatch(r"[A-Za-z0-9_./:-]+",v)]'
+          else echo ENV_NOT_AVAILABLE; fi
+          echo STORAGE_VOLUME_REFERENCES
+          sudo -n /usr/bin/cat "$M/opt/immich/docker-compose.yml" | grep -E '^[[:space:]]*-[[:space:]]+.*(UPLOAD_LOCATION|DB_DATA_LOCATION|/mnt/immich)' || true
+          echo NETWORK_CONFIGURATION
+          if sudo -n /usr/bin/test -f "$M/etc/network/interfaces"; then
+            sudo -n /usr/bin/cat "$M/etc/network/interfaces" | grep -E '^[[:space:]]*(iface|address|netmask|gateway)[[:space:]]' || true
+          fi
+          echo MOUNT_OPTIONS
+          sudo -n /usr/bin/cat "$M/etc/fstab" | awk '$0 !~ /^[[:space:]]*#/ && $3 ~ /^nfs/ {print $1, $2, $3, ($4 ~ /(password|pass=|secret|credential)/ ? "REDACTED" : $4)}'
           echo INSPECTION_COMPLETE
           REMOTE
