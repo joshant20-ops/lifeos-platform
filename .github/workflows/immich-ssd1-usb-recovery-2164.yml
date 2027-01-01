@@ -1,4 +1,4 @@
-name: Schedule bounded Immich native image prefetch (#2164)
+name: Inspect manually installed Immich (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,55 +8,58 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  launch:
+  inspect:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 3
+    timeout-minutes: 4
     steps:
-      - name: Schedule a single delayed attempt to fetch exact missing GHCR images
+      - name: Read-only verification and inventory
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
           W="$HOME/.local/state/ssd4-recovery"
-          test -d "$W"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
-          systemctl --user is-system-running || true
-          test -S "$XDG_RUNTIME_DIR/bus"
-          test "$(loginctl show-user "$(id -u)" -p Linger --value)" = yes
-          curl -fsS --max-time 10 http://192.168.0.81:2283/api/server/ping
-          echo
-          umask 077
-          cat > "$W/native-image-retry-2164.sh" <<'RETRY'
-          #!/bin/bash
-          set -Eeuo pipefail
-          W="$HOME/.local/state/ssd4-recovery"
-          echo "PREFETCH_STARTED $(date -Is)"
-          curl -fsS --max-time 8 http://192.168.0.81:2283/api/server/ping
-          echo
+          systemctl --user show immich-native-image-retry-2164.timer -p ActiveState -p NextElapseUSecRealtime || true
+          systemctl --user show immich-native-image-retry-2164.service -p ActiveState -p Result || true
           ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'bash -s' <<'NAS'
           set -Eeuo pipefail
-          midclt call app.query | python3 -c 'import json,sys; assert not any(x.get("name")=="immich" for x in json.load(sys.stdin)), "Native app already exists"'
-          if ! test "$(awk '/MemAvailable:/{print $2}' /proc/meminfo)" -ge 1572864; then
-            echo "PREFETCH_DEFERRED: TrueNAS memory safety threshold not met"
-            exit 75
-          fi
-          for image in \
-            'ghcr.io/immich-app/immich-server:v4.0.1@sha256:f77527b0defb6cb2a031913d654664096258383d80888cae77c15661b9593907' \
-            'ghcr.io/immich-app/postgres:18-vectorchord1.5.0@sha256:144a8b17a1ad69b10086b64d5a5a76d360faf40d371f1d9818089329dfa9a122'
-          do
-            echo "PREFETCH_IMAGE $image"
-            payload=$(python3 -c 'import json,sys; print(json.dumps({"image":sys.argv[1]}))' "$image")
-            midclt call -job app.image.pull "$payload"
-          done
-          echo PREFETCH_BOTH_PULLS_SUCCEEDED
+          date -Is
+          midclt call app.query | python3 -c '
+          import json,sys
+          apps=json.load(sys.stdin)
+          for a in apps:
+            print("APP", {k:a.get(k) for k in ("name","id","state","version","human_version","upgrade_available")})
+            if a.get("name")!="immich": continue
+            w=a.get("active_workloads",{})
+            print("WORKLOAD", {k:w.get(k) for k in ("containers","used_ports","volumes")})
+            c=a.get("config",{})
+            print("CONFIG_SECTIONS",list(c))
+            def walk(x,p=""):
+              if isinstance(x,dict):
+                for k,v in x.items(): walk(v,p+"."+k)
+              elif isinstance(x,list):
+                for i,v in enumerate(x): walk(v,p+"."+str(i))
+              elif p.rsplit(".",1)[-1] in ("type","host_path","mount_path","postgres_image","postgres_version","image_selector","enable","enabled","port_number","cpu","memory","timezone","user_id","group_id","read_only"):
+                print("SETTING",p,x)
+            walk(c)
+          '
+          midclt call app.image.query | python3 -c 'import json,sys; a=json.load(sys.stdin); print("CACHED_IMMICH",[(x.get("repo_tags"),x.get("repo_digests")) for x in a if "immich-app" in str(x.get("repo_tags",[]))])'
+          echo MEM_AVAIL; grep ^MemAvailable /proc/meminfo
+          midclt call pool.query | python3 -c 'import json,sys; print([(x["name"],x["status"],x.get("free")) for x in json.load(sys.stdin)])'
+          midclt call core.get_methods | python3 -c 'import json,sys; a=json.load(sys.stdin); print("APP_METHODS", sorted(k for k in a if k.startswith("app.") and any(s in k for s in ("exec","shell","console","config","instance","stop","start","update","container"))))'
           NAS
-          curl -fsS --max-time 8 http://192.168.0.81:2283/api/server/ping
+          echo SOURCE_API
+          curl -fsS --max-time 5 http://192.168.0.81:2283/api/server/ping || true
           echo
-          echo "PREFETCH_COMPLETE $(date -Is)"
-          RETRY
-          chmod 700 "$W/native-image-retry-2164.sh"
-          bash -n "$W/native-image-retry-2164.sh"
-          systemd-run --user --unit=immich-native-image-retry-2164 --on-active=1h --timer-property=AccuracySec=1min --property=Type=oneshot --property=TimeoutStartSec=30min --property=RemainAfterExit=yes --property=Nice=15 "$W/native-image-retry-2164.sh"
-          systemctl --user list-timers immich-native-image-retry-2164.timer --no-pager
-          systemctl --user show immich-native-image-retry-2164.timer -p ActiveState -p NextElapseUSecMonotonic
+          echo NATIVE_API
+          curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/ping || true
+          echo
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'TOWER'
+          set -Eeuo pipefail
+          test "$(hostname -s)" = TowerPC
+          qm status 100; qm status 101; qm status 102
+          echo HOST_MEMORY; grep ^MemAvailable /proc/meminfo
+          echo ENGINEER_INTERFACES
+          qm guest cmd 102 network-get-interfaces | python3 -c 'import json,sys,ipaddress; a=json.load(sys.stdin); print([(x.get("name"),[i["ip-address"] for i in x.get("ip-addresses",[]) if i.get("ip-address-type")=="ipv4" and i["ip-address"].startswith("192.168.0.")]) for x in a])' || true
+          TOWER
