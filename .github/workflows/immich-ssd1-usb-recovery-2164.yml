@@ -1,4 +1,4 @@
-name: Check first shared media verified batch (#2164)
+name: Stage verified first-batch NAS dry run (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,37 +8,104 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  inspect:
+  prepare:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 4
     steps:
-      - name: Check aggregate decoding progress and remove finished helper
+      - name: Stage private verified batch and a read-only NAS rehash script
         shell: bash
         run: |
           set -Eeuo pipefail
+          umask 077
           W="$HOME/.local/state/ssd4-recovery"
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@TowerPC.Tailor 'sudo -n bash -s' <<'TOWER'
+          N=/mnt/synology/Joshan/.immich-recovery-2164
+          test "$(findmnt -n -T "$N" -o SOURCE)" = '192.168.0.202:/volume1/homes'
+          test -d "$N"
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@TowerPC.Tailor 'sudo -n bash -s' > "$N/retirement-first-batch.json.partial" <<'TOWER'
           set -Eeuo pipefail
           P=/home/joshan/.local/state/ssd4-recovery/new-nfs
           test "$(findmnt -n -o SOURCE "$P")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
           D="$P/.native-migration-2164/restore-helper/retirement-audit-v1/decode-test"
-          for i in $(seq 1 10); do
-            S=$(cat "$D/status" 2>/dev/null || true)
-            echo "DECODE_STATUS $S"
-            case "$S" in COMPLETE|NO_DECODER) break;; esac
-            sleep 5
-          done
-          if [ -s "$D/counts.json" ]; then cat "$D/counts.json"; echo; fi
+          test "$(cat "$D/status")" = COMPLETE
+          python3 - "$D/verified-dry-run.json" <<'PY'
+          import sys,json
+          r=json.load(open(sys.argv[1]))
+          assert len(r)==100
+          # Only NAS metadata and expected hash; no private native asset IDs/paths needed on NAS.
+          print(json.dumps([x['source'] for x in r]))
+          PY
           TOWER
+          python3 - "$N/retirement-first-batch.json.partial" <<'PY'
+          import json,sys
+          r=json.load(open(sys.argv[1]))
+          assert len(r)==100 and all(x['scope']=='shared-photo' for x in r)
+          PY
+          mv "$N/retirement-first-batch.json.partial" "$N/retirement-first-batch.json"
+          chmod 600 "$N/retirement-first-batch.json"
+          cat > "$N/retirement-first-dry-run.py.partial" <<'PY'
+          import base64, hashlib, json, os, re, stat
+          from pathlib import Path
+          ROOT='/volume1/photo'
+          W=Path('/volume1/homes/Joshan/.immich-recovery-2164')
+          ALLOW=set('jpg jpeg png gif bmp webp tif tiff heic heif avif dng cr2 cr3 nef arw raw raf orf rw2 mp4 mov avi mkv m4v mpg mpeg mts m2ts 3gp webm wmv'.split())
+          EXCLUDE={'documents','document','houses','system reports','@eadir','@tmp','@app'}
+          rows=json.loads((W/'retirement-first-batch.json').read_text())
+          assert len(rows)==100
+          assert os.path.realpath(ROOT)==ROOT and os.path.isdir(ROOT)
+          counts={'verified':0,'skipped':0,'bytes':0}
+          good=[]
+          for r in rows:
+              fd=None; parent=None
+              try:
+                  assert r['scope']=='shared-photo'
+                  rel=base64.b64decode(r['relative_b64'],validate=True).decode('utf-8','strict')
+                  parts=rel.split('/')
+                  assert all(p not in ('','.','..') and not p.startswith('.') and p.lower() not in EXCLUDE for p in parts)
+                  assert parts[-1].rpartition('.')[2].lower() in ALLOW
+                  assert re.fullmatch('[0-9a-f]{64}',r['sha256'])
+                  parent=os.open(ROOT,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+                  for part in parts[:-1]:
+                      nxt=os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=parent)
+                      os.close(parent);parent=nxt
+                  for name in os.listdir(parent):
+                      st=os.stat(name,dir_fd=parent,follow_symlinks=False)
+                      if stat.S_ISDIR(st.st_mode):continue
+                      assert stat.S_ISREG(st.st_mode) and name.rpartition('.')[2].lower() in ALLOW
+                  fd=os.open(parts[-1],os.O_RDONLY|os.O_NOFOLLOW,dir_fd=parent)
+                  a=os.fstat(fd)
+                  assert stat.S_ISREG(a.st_mode) and a.st_size==r['size']
+                  assert a.st_mtime_ns==r['mtime_ns'] and a.st_ctime_ns==r['ctime_ns']
+                  h=hashlib.sha256()
+                  while True:
+                      block=os.read(fd,4*1024*1024)
+                      if not block:break
+                      h.update(block)
+                  z=os.fstat(fd)
+                  assert (a.st_ino,a.st_size,a.st_mtime_ns,a.st_ctime_ns)==(z.st_ino,z.st_size,z.st_mtime_ns,z.st_ctime_ns)
+                  assert h.hexdigest()==r['sha256']
+                  counts['verified']+=1;counts['bytes']+=a.st_size;good.append(r)
+              except (OSError,AssertionError,ValueError,KeyError,TypeError):
+                  counts['skipped']+=1
+              finally:
+                  if fd is not None:os.close(fd)
+                  if parent is not None:os.close(parent)
+          print(json.dumps(counts))
+          print("READ-ONLY TEST: NO FILES DELETED")
+          PY
+          python3 - "$N/retirement-first-dry-run.py.partial" <<'PY'
+          import sys
+          compile(open(sys.argv[1]).read(),sys.argv[1],'exec')
+          PY
+          mv "$N/retirement-first-dry-run.py.partial" "$N/retirement-first-dry-run.py"
+          chmod 600 "$N/retirement-first-dry-run.py"
+          echo "NAS_DRY_RUN_STAGED"
           ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'python3 -' <<'PY'
           import json,subprocess
           def mid(*a):return json.loads(subprocess.check_output(["midclt","call",*a],stderr=subprocess.PIPE))
-          j=mid("core.get_jobs",'[["id","=",1741]]')[0]
-          print("APP_CREATE_JOB",j["state"])
           n="immich-retirement-decode-2164"
-          a=[x for x in mid("app.query") if x["name"]==n]
-          if a: print("HELPER_STATE",a[0]["state"])
+          if any(x["name"]==n for x in mid("app.query")):
+              for m,a in [("app.stop",[n]),("app.delete",[n,json.dumps({"remove_images":False,"remove_ix_volumes":False,"force_remove_ix_volumes":False})])]:
+                  p=subprocess.run(["midclt","call","-job",m,*a],capture_output=True)
+                  print(m,p.returncode);assert p.returncode==0
           print("NATIVE_STATE",mid("app.get_instance","immich")["state"])
           PY
-          curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/ping
-          echo
