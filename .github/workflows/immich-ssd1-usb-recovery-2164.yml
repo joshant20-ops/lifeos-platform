@@ -12,25 +12,53 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Measure current remaining Synology transfer
+      - name: Pause migration safely and inspect VM101 before startup
         shell: bash
         run: |
-          set -eu
+          set -Eeuo pipefail
           test "$(hostname -s)" = Docker
           W="$HOME/.local/state/ssd4-recovery"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           date -Is
-          python3 "$W/immich-transfer-status.py"
-          echo "=== Home queue status ==="
-          systemctl --user show immich-synology-homes-v4 immich-synology-shared-queue -p Id -p SubState -p Result
-          grep -aE '^(HOME_MEDIA_|LOCAL_REUSED_|WAITING_|CLEAN_MEDIA=)' "$W/homes-media-restore.log" | tail -24
-          echo "=== Shared queue checkpoints ==="
-          grep -aE '^(SHARED_|HOME_JOBS_|WAITING_|CLEAN_MEDIA=|LOCAL_REUSED_)' "$W/shared-photo-queue.log" | tail -15 || true
-          echo "=== Prepared network lists and existing destination counts ==="
-          python3 - "$W" <<'PY'
-          import pathlib,sys,os,collections
-          w=pathlib.Path(sys.argv[1])
-          for p in sorted(w.glob('homes-*-clean-files.dat*')):
-              if p.name.endswith('.tmp'):continue
-              print(p.name,p.read_bytes().count(b'\0'),p.stat().st_mtime)
-          PY
+          test "$(findmnt -n -t nfs4 -o SOURCE -M "$W/new-nfs")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
+          systemctl --user show immich-synology-homes-v4 immich-synology-shared-queue immich-synology-media-v3 -p Id -p SubState -p Result
+          systemctl --user stop immich-synology-shared-queue
+          systemctl --user stop immich-synology-homes-v4
+          test "$(systemctl --user show immich-synology-homes-v4 -p MainPID --value)" = 0
+          test "$(systemctl --user show immich-synology-shared-queue -p MainPID --value)" = 0
+          echo NAS_QUEUE_PAUSED
+          grep -aE '^(HOME_MEDIA_|LOCAL_REUSED_|WAITING_)' "$W/homes-media-restore.log" | tail -12
+          echo "=== Shared job launcher and guest access ==="
+          grep -nE 'ssh|qm guest|nfs|midclt|guest|systemd-run' "$W/shared-photo-queue.sh" | grep -v -Ei 'password|secret|token'
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
+          set -eu
+          test "$(hostname -s)" = TowerPC
+          qm status 100
+          qm status 101
+          qm guest exec 101 --timeout 50 -- /bin/bash -c '
+          set -eu
+          echo "=== Guest state ==="
+          hostname -s
+          ip -4 -brief addr
+          for s in docker.service docker.socket immich.service immich-shared-photo-copy.service; do systemctl show "$s" -p Id -p ActiveState -p SubState -p MainPID -p Result; done
+          if systemctl is-active --quiet immich-shared-photo-copy; then systemctl stop immich-shared-photo-copy; fi
+          echo "=== Holds ==="
+          ls -ld /etc/immich-recovery /etc/systemd/system/docker.service.d /etc/systemd/system/docker.socket.d /etc/systemd/system/immich.service.d
+          ls -l /etc/immich-recovery
+          for s in docker.service docker.socket immich.service; do systemctl show "$s" -p DropInPaths -p Conditions -p RequiresMountsFor; done
+          echo "=== Mounts ==="
+          findmnt -rn -t nfs,nfs4,cifs -o SOURCE,TARGET,OPTIONS
+          grep -E "[[:space:]]/mnt/immich[[:space:]]" /etc/fstab
+          getent ahostsv4 truenas.lan | head -1
+          echo "=== Compose topology and local disk ==="
+          df -h / /opt/immich/postgres
+          cd /opt/immich
+          ls -lah docker-compose.yml .env
+          grep -E "^[[:space:]]*(image:|container_name:|restart:|ports:|volumes:|depends_on:|[[:space:]]*-[[:space:]]*(\${UPLOAD_LOCATION}|\${DB_DATA_LOCATION}|/mnt/immich|[0-9]+:[0-9]+))" docker-compose.yml || true
+          grep -E "^(UPLOAD_LOCATION|DB_DATA_LOCATION|IMMICH_VERSION|TZ)=" .env
+          du -sh postgres
+          find /etc/systemd/system -maxdepth 3 -type f -name "*immich*" -printf "%p\n"
+          '
+          REMOTE
+          echo "=== TrueNAS current authorized clients ==="
+          ssh -T -i "$W/truenas-immich-recovery" -o BatchMode=yes -o IdentitiesOnly=yes -o UserKnownHostsFile="$W/truenas-known-hosts" -o StrictHostKeyChecking=yes -o ConnectTimeout=8 truenas_admin@192.168.0.205 'sudo -n midclt call sharing.nfs.query' | python3 -c 'import json,sys; print([{k:x.get(k) for k in ("id","path","hosts","networks","enabled","ro","maproot_user","maproot_group")} for x in json.load(sys.stdin)])'
