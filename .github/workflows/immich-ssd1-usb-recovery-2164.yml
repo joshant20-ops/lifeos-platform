@@ -1,4 +1,4 @@
-name: Verify migrated active media and engineering GPU availability (#2164)
+name: Verify host GPU prerequisites for safe remote Immich ML (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,63 +8,34 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  verify:
+  gpu:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 5
+    timeout-minutes: 3
     steps:
-      - name: Verify migrated counts and clean up temporary database helpers
+      - name: Inspect existing GPU runtime without modifying engineering services
         shell: bash
         run: |
           set -Eeuo pipefail
-          W="$HOME/.local/state/ssd4-recovery"
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@TowerPC.Tailor 'sudo -n bash -s' <<'TOWER'
           set -Eeuo pipefail
-          P=/home/joshan/.local/state/ssd4-recovery/new-nfs
-          test "$(qm status 101)" = 'status: stopped'
-          test "$(findmnt -n -o SOURCE "$P")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
-          D="$P/.native-migration-2164/restore-helper/audit-output"
-          for i in $(seq 1 12); do
-            S=$(cat "$D/status" 2>/dev/null || true)
-            echo "AUDIT_STATUS $S"
-            case "$S" in AUDIT_COMPLETE|FAILED) break;; esac
-            sleep 3
-          done
-          if [ "$S" = FAILED ]; then
-            python3 - "$D/detail.log" <<'PY'
-          import sys
-          s=open(sys.argv[1]).read()
-          for x in ["column","does not exist","ERROR","FATAL","Permission denied","password authentication failed"]:
-              print("ERROR_CATEGORY",x,s.lower().count(x.lower()))
-          PY
-          fi
-          for f in db-counts media-counts; do if [ -f "$D/$f" ]; then echo "$f"; cat "$D/$f"; fi; done
-          echo HOST_GPU
-          lspci -nn | grep -Ei 'VGA compatible|3D controller|Display controller' || true
-          echo HOST_GPU_DEVICES
-          ls -d /dev/dri /dev/nvidia* 2>/dev/null || true
+          test "$(hostname -s)" = TowerPC
+          echo GPU_DRIVER
+          nvidia-smi --query-gpu=name,driver_version,compute_cap,memory.total,memory.used --format=csv,noheader || true
+          echo GPU_CLIENT_COUNT
+          nvidia-smi --query-compute-apps=pid --format=csv,noheader,nounits 2>/dev/null | grep -cE '^[0-9]+$' || true
+          echo HOST_DOCKER
+          if command -v docker >/dev/null; then
+            docker info --format '{{json .Runtimes}}' 2>/dev/null | python3 -c 'import json,sys; print("RUNTIME_NAMES",list(json.load(sys.stdin)))' || true
+            docker ps --format '{{.Image}}' 2>/dev/null | grep -Ei 'immich|ollama|cuda|nvidia' || true
+          else echo HOST_DOCKER_NOT_INSTALLED; fi
+          command -v nvidia-container-cli || true
+          echo ML_LISTENER
+          ss -lnt | awk '$4 ~ /:3003$/ {print $4}'
+          qm status 101
           TOWER
-          ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'python3 -' <<'PY'
-          import json,subprocess
-          def mid(*a): return json.loads(subprocess.check_output(["midclt","call",*a],stderr=subprocess.PIPE))
-          j=mid("core.get_jobs",'[["id","=",1619]]')[0]
-          print("AUDIT_JOB_STATE",j["state"])
-          a=mid("app.get_instance","immich")
-          print("NATIVE_STATE",a["state"], [(x["service_name"],x["state"]) for x in a["active_workloads"]["container_details"]])
-          assert any(x["service_name"]=="server" and x["state"]=="running" for x in a["active_workloads"]["container_details"])
-          for n in ("immich-postcutover-audit-2164","immich-db-rehearsal-2164"):
-              a=[x for x in mid("app.query") if x["name"]==n]
-              if not a: continue
-              if a[0]["state"]!="STOPPED":
-                  p=subprocess.run(["midclt","call","-job","app.stop",n],capture_output=True)
-                  assert p.returncode==0
-              p=subprocess.run(["midclt","call","-job","app.delete",n,json.dumps({"remove_images":False,"remove_ix_volumes":False,"force_remove_ix_volumes":False})],capture_output=True)
-              print("CLEANUP",n,p.returncode)
-              assert p.returncode==0
-          print("AVAILABLE_MEMORY_KIB",next(l.split()[1] for l in open("/proc/meminfo") if l.startswith("MemAvailable:")))
-          PY
-          echo ENGINEER_GPU
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 joshan@192.168.0.204 'hostname -s; lspci -nn 2>/dev/null | grep -Ei "VGA compatible|3D controller|Display controller" || true; ls -d /dev/dri /dev/nvidia* 2>/dev/null || true; command -v nvidia-smi || true; command -v docker || true; docker info --format "{{json .Runtimes}}" 2>/dev/null || true; ss -lnt | awk '"'"'$4 ~ /:3003$/ {print $4}'"'"'' || true
-          echo API
+          echo HOST_ML_PROBE
+          curl -fsS --max-time 4 http://192.168.0.201:3003/ping || true
+          echo
+          echo NATIVE_API
           curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/ping
           echo
-          curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/config | python3 -c 'import json,sys; a=json.load(sys.stdin); print("INITIALIZED",a.get("isInitialized"),"ONBOARDED",a.get("isOnboarded"))'
