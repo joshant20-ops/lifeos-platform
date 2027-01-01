@@ -1,4 +1,4 @@
-name: SSD1 USB discovery (#2164)
+name: SSD3 final qualification and VM preflight (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,49 +8,42 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  inspect:
+  status:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 4
+    timeout-minutes: 2
     steps:
-      - name: Safely retire disconnected read-only recovery pool
+      - name: Verify full qualification and inspect VM disk mapping
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          systemctl --user show ssd3-qualification -p SubState -p Result
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'CHECK'
+          systemctl --user show ssd3-qualification -p ActiveState -p SubState -p Result -p MainPID
+          tail -n 8 "$HOME/.local/state/ssd4-recovery/ssd3-qualification-ssh.log" || true
+          systemctl show immich-recovery-lease.timer -p ActiveState
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'REMOTE'
           set -Eeuo pipefail
-          test "$(hostname -s)" = TowerPC
-          echo DISKS
+          D=/dev/disk/by-id/ata-WDC_WD40EFZZ-68CPAN0_WD-WX12DA6KKD29
+          test "$(lsblk -dn -o SERIAL "$D" | xargs)" = WD-WX12DA6KKD29
+          test ! -e /dev/disk/by-id/ata-P3-2TB_9P50427000681
+          W="$HOME/.local/state/ssd4-recovery/ssd3-qualification"
+          cat "$W/progress.txt" 2>/dev/null || true
+          if test -f "$W/badblocks.log"; then tail -c 1500 "$W/badblocks.log" | tr '\r\b' '\n\n' | tail -6; fi
+          sudo -n /usr/sbin/smartctl -c "$D" | grep -A3 -E '^Self-test execution status:'
+          sudo -n /usr/sbin/smartctl -l selftest "$D" | tail -7
+          sudo -n /usr/sbin/smartctl -H -A "$D" | grep -E 'overall-health|Reallocated_Sector_Ct|Current_Pending_Sector|Offline_Uncorrectable|UDMA_CRC_Error_Count|Temperature_Celsius|Power_On_Hours'
+          echo PHYSICAL_DISKS
           lsblk -d -e 7,11,43 -o NAME,SIZE,MODEL,SERIAL,TRAN,RO
-          echo USB_EVENTS
-          sudo -n /usr/bin/dmesg -T | grep -Ei 'usb 3-5|sdd|uas|I/O error|device offline|offline device|reset SuperSpeed' | tail -22 || true
-          test ! -b /dev/disk/by-id/ata-SSD_4TB_001564
-          test "$(systemctl show immich-media-recovery.service -p MainPID --value)" = 0
-          ! pgrep -x rsync
-          ! pgrep -x zpool
-          test "$(sudo -n /usr/sbin/qm status 100)" = "status: stopped"
-          test "$(sudo -n /usr/sbin/qm status 101)" = "status: stopped"
-          B=/dev/disk/by-id/ata-WDC_WD1005FBYZ-01YCBB2_WD-WMC6M0H9UJ18-part1
-          test "$(findmnt -n -o SOURCE -M /mnt/immich-backup)" = "$(readlink -f "$B")"
-          echo "FLUSH_BACKUP_HDD"
-          sync -f /mnt/immich-backup
-          echo "BACKUP_SIZE"
-          du -sh /mnt/immich-backup/Immich-Media-Recovery 2>/dev/null || true
-          df -h /mnt/immich-backup
-          echo "POOL_PROTECTION"
-          timeout --kill-after=3s 15s sudo -n /usr/sbin/zpool status MediaPool || true
-          test "$(timeout 15 sudo -n /usr/sbin/zpool get -H -o value readonly MediaPool)" = on
-          echo "UNMOUNT_RECOVERY"
-          if mountpoint -q /mnt/recovery/MediaPool/Immich; then
-            test "$(findmnt -n -o SOURCE -M /mnt/recovery/MediaPool/Immich)" = MediaPool/Immich
-            timeout --kill-after=5s 45s sudo -n /usr/sbin/zfs unmount MediaPool/Immich
-          fi
-          echo "EXPORT_RECOVERY_POOL"
-          timeout --kill-after=5s 60s sudo -n /usr/sbin/zpool export MediaPool
-          echo "VERIFY"
+          echo NEW_DISK_LAYOUT
+          lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINTS "$D"
+          echo VM_CONFIGURATION
+          for id in 100 101; do
+            sudo -n /usr/sbin/qm status "$id"
+            sudo -n /usr/sbin/qm config "$id" | grep -E '^(name|boot|onboot|scsi[0-9]+|sata[0-9]+|ide[0-9]+|virtio[0-9]+|hostpci[0-9]+|unused[0-9]+|efidisk[0-9]+):' || true
+          done
+          echo POOLS
           sudo -n /usr/sbin/zpool list
-          findmnt -rn -t zfs -o SOURCE,TARGET || true
-          systemctl show immich-media-recovery.service -p MainPID -p SubState -p Result
-          CHECK
+          echo BACKUP_DESTINATION
+          findmnt -n --mountpoint /mnt/immich-backup || true
+          if mountpoint -q /mnt/immich-backup; then df -h /mnt/immich-backup; fi
+          REMOTE
