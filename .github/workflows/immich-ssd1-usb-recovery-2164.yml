@@ -1,4 +1,4 @@
-name: Revalidate changed-timestamp media and classify folder exclusions (#2164)
+name: Revalidate first retirement batch against live app and physical SSD (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,68 +8,111 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  prepare:
+  verify:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 3
+    timeout-minutes: 5
     steps:
-      - name: Preserve document exclusion and rehash current media
+      - name: Verify physical backup and start fresh read-only live verification
         shell: bash
         run: |
           set -Eeuo pipefail
-          umask 077
-          N=/mnt/synology/Joshan/.immich-recovery-2164
-          findmnt -rn -t nfs,nfs4 -o SOURCE,TARGET | grep -Fx "192.168.0.202:/volume1/homes /mnt/synology"
-          python3 - "$N" <<'PY'
-          import pathlib,sys,tempfile,os,json,hashlib,base64,subprocess
-          p=pathlib.Path(sys.argv[1])
-          src=(p/'retirement-first-diagnose.py').read_text()
-          assert 'os.unlink' not in src and 'os.remove' not in src and 'rmtree' not in src
-          changes={
-              "reasons=collections.Counter()":"reasons=collections.Counter()\nobservations=collections.Counter()",
-              "assert stat.S_ISREG(st.st_mode) and name.rpartition('.')[2].lower() in ALLOW, 'non_media_sibling'":"""assert stat.S_ISREG(st.st_mode), 'non_regular_sibling'
-                  if name.lower() in {'thumbs.db','desktop.ini','.ds_store'}:
-                      observations['known_system_metadata_seen']+=1
-                      continue
-                  ext=name.rpartition('.')[2].lower()
-                  if ext in {'pdf','doc','docx','odt','rtf','txt','xls','xlsx','csv','ppt','pptx','ods','odp','pages','numbers','key','epub'}:
-                      raise AssertionError('document_sibling')
-                  assert ext in ALLOW, 'other_non_media_sibling'""",
-              "assert a.st_mtime_ns==r['mtime_ns'] and a.st_ctime_ns==r['ctime_ns'], 'timestamp'":"""if (a.st_mtime_ns,a.st_ctime_ns)!=(r['mtime_ns'],r['ctime_ns']):
-                  observations['historical_timestamp_changed']+=1
-              # A changed historical timestamp is not proof of changed file content.
-              # Current full SHA256 and stable fd/path identity remain mandatory.""",
-              "assert (a.st_ino,a.st_size,a.st_mtime_ns,a.st_ctime_ns)==(z.st_ino,z.st_size,z.st_mtime_ns,z.st_ctime_ns), 'changed_while_reading'":"""identity=lambda s:(s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
-              assert identity(a)==identity(z), 'changed_while_reading'
-              assert identity(z)==identity(os.stat(parts[-1],dir_fd=parent,follow_symlinks=False)), 'path_changed_while_reading'""",
-              "print('REJECTION REASONS:',json.dumps(dict(reasons),sort_keys=True))":"print('REJECTION REASONS:',json.dumps(dict(reasons),sort_keys=True))\nprint('OBSERVATIONS:',json.dumps(dict(observations),sort_keys=True))"
+          W="$HOME/.local/state/ssd4-recovery"
+          curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/ping
+          echo
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@TowerPC.Tailor 'sudo -n bash -s' <<'TOWER'
+          set -Eeuo pipefail
+          test "$(qm status 101)" = 'status: stopped'
+          D=/dev/disk/by-id/ata-P3-2TB_9P50427000681
+          test "$(blockdev --getro "$D")" = 1
+          test "$(blockdev --getro "$D-part1")" = 1
+          test "$(readlink -f "$(findmnt -n -o SOURCE /mnt/ssd4-backup-ro)")" = "$(readlink -f "$D-part1")"
+          P=/home/joshan/.local/state/ssd4-recovery/new-nfs
+          test "$(findmnt -n -o SOURCE "$P")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
+          R="$P/.native-migration-2164/restore-helper/retirement-audit-v1"
+          install -d -m 0770 -o 999 -g 568 "$R/fresh-batch"
+          python3 - "$R" <<'PY'
+          import os,json,sys,hashlib,sqlite3,stat
+          from pathlib import Path
+          r=Path(sys.argv[1]);root=Path('/mnt/ssd4-backup-ro')
+          db=sqlite3.connect('file:/var/lib/immich-recovery/ssd4-backup-index/backup-sha256.sqlite?mode=ro',uri=True)
+          rows=json.loads((r/'decode-test'/'verified-dry-run.json').read_text())
+          assert len(rows)==100
+          out=[]
+          for x in rows:
+              h=x['source']['sha256']; n=int(x['source']['size'])
+              for (raw,) in db.execute("SELECT path FROM files WHERE status='OK' AND size=? AND (sha256=? OR sha256=?)",(n,bytes.fromhex(h),h)):
+                  p=Path(os.fsdecode(raw))
+                  if not p.is_absolute():p=root/p
+                  try:
+                      if not p.is_relative_to(root) or p.resolve(strict=True)!=p:continue
+                      with p.open('rb') as fd:
+                          a=os.fstat(fd.fileno())
+                          if not stat.S_ISREG(a.st_mode) or a.st_size!=n:continue
+                          digest=hashlib.sha256()
+                          for chunk in iter(lambda:fd.read(4*1024*1024),b''):digest.update(chunk)
+                          z=os.fstat(fd.fileno())
+                      if (a.st_dev,a.st_ino,a.st_size,a.st_mtime_ns,a.st_ctime_ns)!=(z.st_dev,z.st_ino,z.st_size,z.st_mtime_ns,z.st_ctime_ns):continue
+                      if digest.hexdigest()!=h:continue
+                      out.append(x);break
+                  except OSError:continue
+          p=r/'fresh-batch'/'backup-ok.json';p.write_text(json.dumps(out));os.chown(p,999,568);os.chmod(p,0o640)
+          print('PHYSICAL_BACKUP_REHASH_OK',len(out),'OF',len(rows))
+          assert out
+          PY
+          TOWER
+          ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'python3 -' <<'PY'
+          import json,subprocess
+          def mid(*a):return json.loads(subprocess.check_output(["midclt","call",*a],stderr=subprocess.PIPE))
+          assert mid("app.get_instance","immich")["state"]=="RUNNING"
+          c=mid("app.config","immich")
+          assert c["postgres"]["data"]["host_path_config"]["path"]=="/mnt/MediaPool4TB/ImmichNativePG2164"
+          n="immich-retirement-fresh-2164"
+          assert not any(x["name"]==n for x in mid("app.query"))
+          db=r'''
+          set -Eeuo pipefail
+          umask 027
+          export PGHOST=pgvecto PGPORT=5432 PGCONNECT_TIMEOUT=5 PGOPTIONS="-c default_transaction_read_only=on"
+          for u in postgres immich; do
+            export PGUSER="$u"
+            if psql -X -At -d immich -c 'SELECT current_database()' 2>/dev/null | grep -Fx immich >/dev/null; then break; fi
+          done
+          test "$(psql -X -At -d immich -c 'SHOW transaction_read_only')" = on
+          psql -X -v ON_ERROR_STOP=1 -At -0 -d immich -c "SELECT json_build_object('id',a.id,'original',a.\"originalPath\",'type',a.type,'files',json_agg(json_build_object('type',af.type,'path',af.path))) FROM asset a JOIN asset_file af ON a.id=af.\"assetId\" WHERE a.\"deletedAt\" IS NULL AND a.\"originalPath\" LIKE '/import-synology/%' GROUP BY a.id HAVING count(*) FILTER (WHERE af.type::text='thumbnail')>0 AND count(*) FILTER (WHERE af.type::text='preview')>0" >/result/current.partial
+          mv /result/current.partial /result/current.dat
+          sleep 600
+          '''
+          js=r'''
+          const fs=require('fs'),crypto=require('crypto'),cp=require('child_process'),path=require('path');
+          const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+          const statkey=s=>[s.dev,s.ino,s.size,s.mtimeMs,s.ctimeMs].join(':');
+          function safe(p,root){if(typeof p!=='string'||!p.startsWith(root+'/')||path.normalize(p)!==p||fs.realpathSync(p)!==p)throw Error('path');const s=fs.statSync(p);if(!s.isFile()||s.size===0)throw Error('file');return s;}
+          function decode(p){if(cp.spawnSync('ffmpeg',['-nostdin','-v','error','-xerror','-threads','1','-i',p,'-map','0:v:0','-frames:v','1','-f','null','-'],{stdio:'ignore',timeout:20000}).status!==0)throw Error('decode');}
+          function hash(p){const h=crypto.createHash('sha256'),fd=fs.openSync(p,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW);try{const b=Buffer.alloc(1048576);let n;while((n=fs.readSync(fd,b,0,b.length,null))>0)h.update(b.subarray(0,n));}finally{fs.closeSync(fd);}return h.digest('hex');}
+          async function main(){
+            fs.writeFileSync('/result/fresh-status','RUNNING',{mode:0o640});
+            for(let i=0;i<60&&!fs.existsSync('/result/current.dat');i++)await sleep(1000);
+            const current=new Map(fs.readFileSync('/result/current.dat','utf8').split('\0').filter(Boolean).map(x=>{const a=JSON.parse(x);return[a.id,a];}));
+            const inputs=JSON.parse(fs.readFileSync('/result/backup-ok.json','utf8'));
+            let ok=[],failed=0;
+            for(const r of inputs){try{const a=current.get(r.asset.id);
+              if(!a||a.type!=='IMAGE'||a.original!==r.asset.original)throw Error('inactive');
+              const p=a.original,s=safe(p,'/import-synology');
+              if(s.size!==Number(r.source.size)||hash(p)!==r.source.sha256)throw Error('hash');
+              decode(p);
+              for(const t of ['thumbnail','preview']){const arr=a.files.filter(x=>x.type===t);if(arr.length!==1)throw Error('reference');let q=arr[0].path;if(!q.startsWith('/'))q='/data/'+q;const z=safe(q,'/data/thumbs');decode(q);if(statkey(z)!==statkey(fs.statSync(q)))throw Error('changed');}
+              if(statkey(s)!==statkey(fs.statSync(p)))throw Error('changed');ok.push(r.source);
+            }catch(e){failed++;}}
+            fs.writeFileSync('/result/fresh-verified.json',JSON.stringify({verified_at:Math.floor(Date.now()/1000),rows:ok}),{mode:0o640});
+            fs.writeFileSync('/result/fresh-counts.json',JSON.stringify({tested:inputs.length,passed:ok.length,failed}),{mode:0o640});
+            fs.writeFileSync('/result/fresh-status','COMPLETE',{mode:0o640});
+            await sleep(600000);
           }
-          # The replacement indentation is the actual nested Python indentation.
-          changes["assert stat.S_ISREG(st.st_mode) and name.rpartition('.')[2].lower() in ALLOW, 'non_media_sibling'"]="assert stat.S_ISREG(st.st_mode), 'non_regular_sibling'\n            if name.lower() in {'thumbs.db','desktop.ini','.ds_store'}:\n                observations['known_system_metadata_seen']+=1\n                continue\n            ext=name.rpartition('.')[2].lower()\n            if ext in {'pdf','doc','docx','odt','rtf','txt','xls','xlsx','csv','ppt','pptx','ods','odp','pages','numbers','key','epub'}:\n                raise AssertionError('document_sibling')\n            assert ext in ALLOW, 'other_non_media_sibling'"
-          changes["assert a.st_mtime_ns==r['mtime_ns'] and a.st_ctime_ns==r['ctime_ns'], 'timestamp'"]="if (a.st_mtime_ns,a.st_ctime_ns)!=(r['mtime_ns'],r['ctime_ns']):\n            observations['historical_timestamp_changed']+=1"
-          changes["assert (a.st_ino,a.st_size,a.st_mtime_ns,a.st_ctime_ns)==(z.st_ino,z.st_size,z.st_mtime_ns,z.st_ctime_ns), 'changed_while_reading'"]="identity=lambda s:(s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns)\n        assert identity(a)==identity(z), 'changed_while_reading'\n        assert identity(z)==identity(os.stat(parts[-1],dir_fd=parent,follow_symlinks=False)), 'path_changed_while_reading'"
-          for a,b in changes.items():
-              assert a in src, 'unexpected original script'
-              src=src.replace(a,b)
-          compile(src,'retirement-first-rehash.py','exec')
-          # Isolated fake media inputs: changed historic time + correct hash accepted;
-          # known system metadata ignored; actual document and unknown siblings rejected;
-          # same-size changed contents rejected. No source deletion code exists.
-          with tempfile.TemporaryDirectory() as td:
-              root=pathlib.Path(td)/'photo';root.mkdir()
-              rows=[]
-              for folder,sibling,good in [('clean',None,True),('metadata','Thumbs.db',True),('docs','invoice.pdf',True),('unknown','unknown.bin',True),('mismatch',None,False)]:
-                  d=root/folder;d.mkdir();f=d/'one.jpg';f.write_bytes(b'test')
-                  if sibling:(d/sibling).write_bytes(b'fixture')
-                  rows.append({'scope':'shared-photo','relative_b64':base64.b64encode((folder+'/one.jpg').encode()).decode(),'sha256':hashlib.sha256(b'test' if good else b'xxxx').hexdigest(),'size':4,'mtime_ns':1,'ctime_ns':1})
-              (pathlib.Path(td)/'retirement-first-batch.json').write_text(json.dumps(rows))
-              fixture=src.replace("ROOT='/volume1/photo'","ROOT="+repr(str(root))).replace("W=Path('/volume1/homes/Joshan/.immich-recovery-2164')","W=Path("+repr(td)+")").replace('assert len(rows)==100','assert len(rows)==5')
-              r=subprocess.run([sys.executable,'-c',fixture],capture_output=True,text=True,check=True)
-              lines=r.stdout.splitlines()
-              assert json.loads(lines[0])=={'verified':2,'skipped':3,'bytes':8}
-              assert json.loads(lines[1].split(': ',1)[1])=={'document_sibling':1,'hash_mismatch':1,'other_non_media_sibling':1}
-              assert len(list(root.rglob('one.jpg')))==5
-              print('FIXTURE_TEST_PASSED')
-          out=p/'retirement-first-rehash.py.partial'
-          out.write_text(src);out.chmod(0o600);out.replace(p/'retirement-first-rehash.py')
-          print('REHASH_STAGED')
+          main().catch(()=>{fs.writeFileSync('/result/fresh-status','FAILED',{mode:0o640});process.exit(1);});
+          '''
+          root="/mnt/MediaPool4TB/Immich/.native-migration-2164/restore-helper/retirement-audit-v1/fresh-batch"
+          common={"pull_policy":"never","cap_drop":["ALL"],"security_opt":["no-new-privileges:true"],"mem_limit":"1g","cpus":1,"restart":"no"}
+          spec={"services":{"audit":{**common,"image":"ghcr.io/immich-app/postgres:18-vectorchord1.5.0@sha256:144a8b17a1ad69b10086b64d5a5a76d360faf40d371f1d9818089329dfa9a122","user":"999:568","entrypoint":["/bin/bash","-c"],"command":[db.replace("$","$$")],"environment":{"PGPASSWORD":c["postgres"]["password"]},"networks":["immich"],"volumes":[root+":/result:rw"]},"decode":{**common,"image":"ghcr.io/immich-app/immich-server:v4.0.1@sha256:f77527b0defb6cb2a031913d654664096258383d80888cae77c15661b9593907","user":"568:568","entrypoint":["node","-e"],"command":[js.replace("$","$$")],"network_mode":"none","volumes":[root+":/result:rw","/mnt/MediaPool4TB/ImmichNativeStage2164/library:/data:ro","/mnt/MediaPool4TB/ImmichNativeStage2164/Shared:/import-synology:ro"]}},"networks":{"immich":{"external":True,"name":"ix-internal-immich-immich-net"}}}
+          p=subprocess.run(["midclt","call","app.create",json.dumps({"app_name":n,"custom_app":True,"custom_compose_config":spec})],capture_output=True,text=True)
+          if p.returncode: print("CREATE_FAILED");raise SystemExit(1)
+          print("FRESH_JOB",p.stdout.strip())
           PY
