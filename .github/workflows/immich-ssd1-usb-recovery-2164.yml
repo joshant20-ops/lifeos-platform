@@ -1,4 +1,4 @@
-name: Inspect manually installed Immich (#2164)
+name: Check migration compatibility and cancel obsolete image timer (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -12,54 +12,45 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 4
     steps:
-      - name: Read-only verification and inventory
+      - name: Verify installed app and permitted database access
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
           W="$HOME/.local/state/ssd4-recovery"
+          curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/ping
+          echo
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
-          systemctl --user show immich-native-image-retry-2164.timer -p ActiveState -p NextElapseUSecRealtime || true
-          systemctl --user show immich-native-image-retry-2164.service -p ActiveState -p Result || true
+          systemctl --user stop immich-native-image-retry-2164.timer
+          echo IMAGE_TIMER_CANCELLED
           ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'bash -s' <<'NAS'
           set -Eeuo pipefail
-          date -Is
-          midclt call app.query | python3 -c '
+          midclt call app.config immich | python3 -c '
           import json,sys
-          apps=json.load(sys.stdin)
-          for a in apps:
-            print("APP", {k:a.get(k) for k in ("name","id","state","version","human_version","upgrade_available")})
-            if a.get("name")!="immich": continue
-            w=a.get("active_workloads",{})
-            print("WORKLOAD", {k:w.get(k) for k in ("containers","used_ports","volumes")})
-            c=a.get("config",{})
-            print("CONFIG_SECTIONS",list(c))
-            def walk(x,p=""):
-              if isinstance(x,dict):
-                for k,v in x.items(): walk(v,p+"."+k)
-              elif isinstance(x,list):
-                for i,v in enumerate(x): walk(v,p+"."+str(i))
-              elif p.rsplit(".",1)[-1] in ("type","host_path","mount_path","postgres_image","postgres_version","image_selector","enable","enabled","port_number","cpu","memory","timezone","user_id","group_id","read_only"):
-                print("SETTING",p,x)
-            walk(c)
+          a=json.load(sys.stdin)
+          def walk(x,p=""):
+            if isinstance(x,dict):
+              for k,v in x.items(): walk(v,p+"."+k)
+            elif isinstance(x,list):
+              for i,v in enumerate(x): walk(v,p+"."+str(i))
+            elif not any(s in p.lower() for s in ("password","secret","token","credential","key","url","env")):
+              print("CONFIG",p,x if isinstance(x,(bool,int)) or p.rsplit(".",1)[-1] in ("type","host_path","mount_path","postgres_image","postgres_version","image_selector","image","timezone","storage_type") else "[set]")
+          walk(a)
           '
-          midclt call app.image.query | python3 -c 'import json,sys; a=json.load(sys.stdin); print("CACHED_IMMICH",[(x.get("repo_tags"),x.get("repo_digests")) for x in a if "immich-app" in str(x.get("repo_tags",[]))])'
-          echo MEM_AVAIL; grep ^MemAvailable /proc/meminfo
-          midclt call pool.query | python3 -c 'import json,sys; print([(x["name"],x["status"],x.get("free")) for x in json.load(sys.stdin)])'
-          midclt call core.get_methods | python3 -c 'import json,sys; a=json.load(sys.stdin); print("APP_METHODS", sorted(k for k in a if k.startswith("app.") and any(s in k for s in ("exec","shell","console","config","instance","stop","start","update","container"))))'
+          midclt call app.get_instance immich | python3 -c 'import json,sys; a=json.load(sys.stdin); w=a.get("active_workloads",{}); print("INSTANCE_KEYS",list(a),"WORKLOAD_KEYS",list(w)); print("CONTAINER_DETAILS",w.get("container_details",[]))'
+          midclt call app.container_console_choices immich | python3 -c 'import json,sys; print("CONSOLE_CHOICES",json.load(sys.stdin))'
+          midclt call app.image.query | python3 -c 'import json,sys; a=json.load(sys.stdin); print("IMAGE_KEYS",list(a[0]) if a else []); print("IMMICH_IMAGES",[(x.get("tags",x.get("repo_tags")), x.get("id")) for x in a if "immich-app" in str(x.get("tags",x.get("repo_tags",[])))])'
+          if sudo -n true >/dev/null 2>&1; then echo SUDO_AVAILABLE; else echo SUDO_REQUIRES_INTERACTIVE_AUTH; fi
+          if docker ps --format '{{.Names}}' >/dev/null 2>&1; then echo DOCKER_ACCESS_AVAILABLE; else echo DOCKER_ACCESS_UNAVAILABLE; fi
+          for p in /mnt/MediaPool4TB/ImmichNativeStage2164 /mnt/MediaPool4TB/ImmichNativeStage2164/library /mnt/MediaPool4TB/ImmichNativeStage2164/Shared /mnt/.ix-apps/app_mounts/immich/postgres_data /mnt/MediaPool4TB/Immich/.native-migration-2164/restore-helper; do stat -c '%n %a %u:%g' "$p" 2>/dev/null || echo "NOT_VISIBLE $p"; done
           NAS
-          echo SOURCE_API
-          curl -fsS --max-time 5 http://192.168.0.81:2283/api/server/ping || true
+          echo NATIVE_VERSION
+          curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/version
           echo
-          echo NATIVE_API
-          curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/ping || true
-          echo
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'TOWER'
-          set -Eeuo pipefail
-          test "$(hostname -s)" = TowerPC
-          qm status 100; qm status 101; qm status 102
-          echo HOST_MEMORY; grep ^MemAvailable /proc/meminfo
-          echo ENGINEER_INTERFACES
-          qm guest cmd 102 network-get-interfaces | python3 -c 'import json,sys,ipaddress; a=json.load(sys.stdin); print([(x.get("name"),[i["ip-address"] for i in x.get("ip-addresses",[]) if i.get("ip-address-type")=="ipv4" and i["ip-address"].startswith("192.168.0.")]) for x in a])' || true
-          TOWER
+          echo NATIVE_ONBOARDING
+          curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/config | python3 -c 'import json,sys; a=json.load(sys.stdin); print({k:v for k,v in a.items() if k in ("isInitialized","isOnboarded","isAdminRegistered","loginPageMessage")})' || true
+          echo REMOTE_ML_PROBE
+          for route in /ping /openapi.json; do
+            if [ "$route" = /ping ]; then curl -fsS --max-time 3 "http://192.168.0.204:3003$route" || true; echo; else curl -fsS --max-time 3 "http://192.168.0.204:3003$route" | python3 -c 'import json,sys; a=json.load(sys.stdin); print("ML_API",a.get("info",{}).get("title"),a.get("info",{}).get("version"),sorted(a.get("paths",{})))' || true; fi
+          done
