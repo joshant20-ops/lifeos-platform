@@ -12,29 +12,18 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Estimate remaining network bytes after verified local reuse
+      - name: Read aggregate completed reuse by scope
         shell: bash
         run: |
           set -eu
           test "$(hostname -s)" = Docker
-          W="$HOME/.local/state/ssd4-recovery"
-          python3 - "$W" <<'PY'
-          import pathlib,sys,re,json,collections
-          w=pathlib.Path(sys.argv[1])
-          for name in ('homes-media-restore.log','shared-photo-queue.log'):
-              p=w/name
-              if not p.exists(): continue
-              print('===',name,'===')
-              for line in p.read_bytes().splitlines():
-                  if any(s in line for s in (b'LOCAL_REUSED_',b'VERIFIED',b'COPYING',b'NETWORK_',b'WAITING_',b'TOTAL_BYTES',b'FILES=',b'BYTES=')):
-                      if not b'/' in line[:100]: print(line[:180].decode(errors='replace'))
-          p=w/'new-nfs/.ssd4-content-stage-2164/materialized.jsonl'
-          if p.is_file():
-              a=collections.Counter();n=collections.Counter()
-              for line in p.open():
-                  x=json.loads(line)
-                  k=x.get('scope','unknown')
-                  a[k]+=int(x.get('size',0));n[k]+=1
-              print('MATERIALIZED_BY_SCOPE',[(k,n[k],round(v/1e9,2)) for k,v in a.items()])
-          else: print('Manifest not accessible as current user')
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n python3 -' <<'PY'
+          import pathlib,json,collections
+          p=pathlib.Path('/home/joshan/.local/state/ssd4-recovery/new-nfs/.ssd4-content-stage-2164/materialized.jsonl')
+          a=collections.Counter();n=collections.Counter()
+          for line in p.open():
+              x=json.loads(line)
+              k=x.get('scope','unknown')
+              a[k]+=int(x.get('size',0));n[k]+=1
+          print('MATERIALIZED_BY_SCOPE',[(k,n[k],round(v/1e9,2)) for k,v in a.items()])
           PY
