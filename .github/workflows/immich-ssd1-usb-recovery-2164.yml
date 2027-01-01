@@ -19,13 +19,13 @@ jobs:
           test "$(hostname -s)" = Docker
           W="$HOME/.local/state/ssd4-recovery"
           echo ==== TRANSFERS ====
-          systemctl --user list-units --type=service --all --no-pager --plain | grep -E 'immich|ssd4' | cut -c1-180 || true
+          XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus systemctl --user list-units --type=service --all --no-pager --plain | grep -E 'immich|ssd4' | cut -c1-180 || true
           echo ==== TRUENAS ====
-          ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'sudo -n bash -s' <<'NAS'
+          ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'bash -s' <<'NAS'
           set -Eeuo pipefail
           midclt call system.version
-          zpool status MediaPool4TB
-          zfs list -r -o name,used,avail,mountpoint MediaPool4TB
+          midclt call pool.query | python3 -c 'import json,sys; print([{k:x.get(k) for k in ("name","status","healthy","size","free")} for x in json.load(sys.stdin)])'
+          midclt call pool.dataset.query | python3 -c 'import json,sys; print([(x.get("name"),x.get("mountpoint")) for x in json.load(sys.stdin) if str(x.get("name","")).startswith("MediaPool4TB")])'
           echo ==== APPS ====
           midclt call docker.config | python3 -c 'import json,sys; j=json.load(sys.stdin); print({k:j.get(k) for k in ("pool","dataset","enable_image_updates","nvidia")})'
           midclt call app.query | python3 -c 'import json,sys; print([(x.get("name"),x.get("state"),x.get("version"),x.get("human_version")) for x in json.load(sys.stdin)])'
@@ -33,7 +33,7 @@ jobs:
           echo ==== NAS CAPACITY ====
           free -h
           df -h /mnt/MediaPool4TB/Immich
-          stat -c '%a %u:%g %n' /mnt/MediaPool4TB/Immich/{library,Shared,import-synology}
+          stat -c '%a %u:%g %n' /mnt/MediaPool4TB/Immich/{library,Shared,import-synology} || true
           NAS
           echo ==== PROXMOX + IMMICH ====
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
