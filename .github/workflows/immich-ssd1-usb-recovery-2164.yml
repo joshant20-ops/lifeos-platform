@@ -12,171 +12,33 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Queue verified SSD4 payloads for direct local TrueNAS staging
+      - name: Check NAS-local matcher and SSD4 direct-copy jobs
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
+          W="$HOME/.local/state/ssd4-recovery"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          echo "===== TRANSFER ====="
+          python3 "$W/immich-transfer-status.py"
+          echo "===== NAS LOCAL HASH BATCH ====="
+          systemctl --user show immich-nas-hash-batch -p Id -p SubState -p Result
+          tail -5 "$W/nas-local-hash-batch.log"
+          test "$(findmnt -n -t nfs4 -o SOURCE -M /mnt/synology)" = '192.168.0.202:/volume1/homes'
+          DEST=/mnt/synology/Joshan/.immich-recovery-2164
+          test "$(sudo -n cat "$DEST/owner-marker")" = IMMICH-RECOVERY-2164
+          for f in ssd4-digests.tsv nas-match-progress.txt nas-matches.jsonl nas-match.log; do
+            if sudo -n /usr/bin/test -e "$DEST/$f"; then
+              sudo -n /usr/bin/stat -c '%n %s bytes' "$DEST/$f"
+              if [[ "$f" == nas-match-progress.txt || "$f" == nas-match.log ]]; then sudo -n /usr/bin/tail -12 "$DEST/$f"; fi
+            else echo "$f not present yet"; fi
+          done
+          echo "===== SSD4 DIRECT STAGE ====="
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
           set -Eeuo pipefail
-          umask 077
           test "$(hostname -s)" = TowerPC
-          W=/var/lib/immich-recovery/ssd4-backup-index
-          test -s "$W/backup-sha256.sqlite"
-          test "$(systemctl show immich-ssd4-local-stage -p MainPID --value)" = 0
-          cat > "$W/local-stage.py" <<'PY'
-          #!/usr/bin/env python3
-          """Copy one verified SSD4 payload per digest to a private TrueNAS staging area."""
-          import os, pathlib, sqlite3, stat, hashlib, time, subprocess, tempfile, sys, fcntl
-          os.umask(0o077)
-          W=pathlib.Path("/var/lib/immich-recovery/ssd4-backup-index")
-          SOURCE=b"/mnt/ssd4-backup-ro"
-          NFS=pathlib.Path("/home/joshan/.local/state/ssd4-recovery/new-nfs")
-          STAGE=NFS/".ssd4-content-stage-2164"
-          UUID="1623b3a5-ce5c-4540-ae44-a7b7f66ad754"
-          IDENTITY=UUID+":9P50427000681:media-clean-v1"
-          def cmd(*a):return subprocess.check_output(a,text=True,timeout=10).strip()
-          def guard():
-              p=os.path.realpath("/dev/disk/by-uuid/"+UUID)
-              d="/dev/"+cmd("lsblk","-dn","-o","PKNAME",p)
-              assert cmd("lsblk","-dn","-o","SERIAL",d)=="9P50427000681"
-              assert cmd("blockdev","--getro",d)==cmd("blockdev","--getro",p)=="1"
-              assert cmd("findmnt","-n","-o","SOURCE","-M",os.fsdecode(SOURCE))==p
-              assert "ro" in cmd("findmnt","-n","-o","OPTIONS","-M",os.fsdecode(SOURCE)).split(",")
-              assert cmd("findmnt","-n","-t","nfs4","-o","SOURCE","-M",str(NFS))=="192.168.0.205:/mnt/MediaPool4TB/Immich"
-              opts=cmd("findmnt","-n","-o","OPTIONS","-M",str(NFS)).split(",")
-              assert "rw" in opts and "addr=192.168.0.205" in opts
-          def progress(lines):
-              p=W/"local-stage-progress.tmp"
-              p.write_text("\n".join(lines)+"\n")
-              os.replace(p,W/"local-stage-progress.txt")
-          def digest_file(path,size,callback=lambda n:None):
-              h=hashlib.sha256();nr=0
-              fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
-              with os.fdopen(fd,"rb") as f:
-                  a=os.fstat(f.fileno())
-                  if not stat.S_ISREG(a.st_mode) or a.st_size!=size:raise OSError("Unexpected file size or type")
-                  while True:
-                      b=f.read(4*1024*1024)
-                      if not b:break
-                      h.update(b);nr+=len(b);callback(nr)
-                  z=os.fstat(f.fileno())
-                  if nr!=size or (a.st_size,a.st_mtime_ns,a.st_ctime_ns)!=(z.st_size,z.st_mtime_ns,z.st_ctime_ns):raise OSError("File changed during validation")
-              return h.digest()
-          def copy_verified(source,target,size,digest,mtime,callback=lambda n:None):
-              # Never overwrite a destination; if a previous identical staged blob exists, verify it.
-              if os.path.lexists(target):
-                  if digest_file(target,size,callback)!=digest:raise OSError("Existing staged payload mismatch")
-                  return False
-              fd,tmp=tempfile.mkstemp(prefix=".incoming-",dir=target.parent)
-              try:
-                  nr=0;h=hashlib.sha256()
-                  with os.fdopen(fd,"wb") as out:
-                      srcfd=os.open(source,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
-                      with os.fdopen(srcfd,"rb") as f:
-                          a=os.fstat(f.fileno())
-                          if not stat.S_ISREG(a.st_mode) or (a.st_size,a.st_mtime_ns)!=(size,mtime):raise OSError("Backup file changed")
-                          while True:
-                              b=f.read(4*1024*1024)
-                              if not b:break
-                              h.update(b);out.write(b);nr+=len(b);callback(nr)
-                          z=os.fstat(f.fileno())
-                          if nr!=size or h.digest()!=digest or (a.st_size,a.st_mtime_ns,a.st_ctime_ns)!=(z.st_size,z.st_mtime_ns,z.st_ctime_ns):raise OSError("Backup digest changed")
-                      out.flush();os.fsync(out.fileno())
-                  if digest_file(tmp,size)!=digest:raise OSError("TrueNAS read-back digest mismatch")
-                  # Atomic no-overwrite promotion on the same dataset.
-                  os.link(tmp,target,follow_symlinks=False)
-                  return True
-              finally:
-                  os.unlink(tmp)
-          def fixture():
-              with tempfile.TemporaryDirectory() as t:
-                  p=pathlib.Path(t);a=p/"source";b=p/"stage"
-                  a.write_bytes(b"exact media");h=hashlib.sha256(a.read_bytes()).digest()
-                  assert copy_verified(a,b,a.stat().st_size,h,a.stat().st_mtime_ns)
-                  assert b.read_bytes()==a.read_bytes()
-                  assert not copy_verified(a,b,a.stat().st_size,h,a.stat().st_mtime_ns)
-                  try:copy_verified(a,b,a.stat().st_size,b"x"*32,a.stat().st_mtime_ns)
-                  except OSError:pass
-                  else:raise AssertionError("Mismatch incorrectly accepted")
-                  assert b.read_bytes()==a.read_bytes()
-              print("READBACK_AND_NO_OVERWRITE_FIXTURE_PASSED")
-          if sys.argv[1:]==["--test"]:
-              fixture();raise SystemExit(0)
-          assert len(sys.argv)==1
-          lock=open(W/"local-stage.lock","a");fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-          progress(["State: WAITING FOR SSD4 HASH INDEX","Source: read-only; no NAS source deletion"])
-          for i in range(960):
-              s=dict(x.split("=",1) for x in cmd("systemctl","show","immich-ssd4-backup-index","-p","SubState","-p","Result").splitlines())
-              assert s.get("Result")=="success"
-              if s.get("SubState")=="exited":break
-              assert s.get("SubState")=="running"
-              time.sleep(15)
-          else:raise RuntimeError("Backup hash wait timed out")
-          guard()
-          db=sqlite3.connect("file:"+str(W/"backup-sha256.sqlite")+"?mode=ro",uri=True,timeout=10)
-          assert db.execute("SELECT v FROM meta WHERE k='identity'").fetchone()[0]==IDENTITY
-          assert db.execute("SELECT v FROM meta WHERE k='hash_complete'").fetchone()
-          # Copy one physical payload per unique digest rather than duplicating identical historical files.
-          jobs=db.execute("SELECT min(path),size,sha256 FROM files WHERE status='OK' AND length(sha256)=32 GROUP BY size,sha256 ORDER BY min(path)").fetchall()
-          assert jobs
-          total=sum(s for _,s,_ in jobs)
-          v=os.statvfs(NFS)
-          assert v.f_bavail*v.f_frsize>total+10*2**30
-          if STAGE.exists():
-              assert STAGE.is_dir() and not STAGE.is_symlink()
-              assert (STAGE/"owner-marker").read_text().strip()=="IMMICH-RECOVERY-2164"
-          else:
-              STAGE.mkdir(mode=0o700)
-              (STAGE/"owner-marker").write_text("IMMICH-RECOVERY-2164\n")
-          stage_db=sqlite3.connect(W/"local-stage.sqlite")
-          stage_db.execute("PRAGMA journal_mode=WAL")
-          stage_db.execute("PRAGMA synchronous=FULL")
-          stage_db.execute("CREATE TABLE IF NOT EXISTS payloads (sha256 BLOB PRIMARY KEY,size INTEGER,backup_path BLOB,status TEXT,checked INTEGER)")
-          stage_db.commit()
-          n=done=good=goodbytes=errors=copied=0
-          start=time.monotonic();last=0;guard_at=start
-          def report(inflight=0,state="LOCAL COPY + READBACK"):
-              pct=100*(done+inflight)/max(total,1)
-              speed=(done+inflight)/max(time.monotonic()-start,.01)
-              eta=(total-done-inflight)/speed/60 if speed else None
-              progress([f"State: {state}",f"[{'#'*min(40,int(pct/2.5)):<40}] {pct:5.1f}%",f"Payloads checked: {n:,}/{len(jobs):,}",f"Verified staged data: {goodbytes/2**30:.2f}/{total/2**30:.2f} GiB",f"Files verified: {good:,}",f"Current effective speed: {speed/2**20:.2f} MiB/s",f"ETA: {eta:.1f} min" if eta is not None else "ETA: calculating",f"Errors: {errors}","Private staging only; no Immich import or Synology deletion until exact live match."])
-          def tick(nr):
-              global last
-              if time.monotonic()-last>=5:report(nr);last=time.monotonic()
-          report()
-          for path,size,digest in jobs:
-              assert isinstance(path,bytes) and all(p not in (b"",b".",b"..") for p in path.split(b"/"))
-              assert path.startswith((b"Tailor_1/photo/",b"Tailor_1/homes/"))
-              if time.monotonic()-guard_at>=30:guard();guard_at=time.monotonic()
-              h=digest.hex()
-              folder=STAGE/h[:2]
-              folder.mkdir(mode=0o700,exist_ok=True)
-              assert not folder.is_symlink()
-              target=folder/h
-              meta=db.execute("SELECT mtime_ns FROM files WHERE path=? AND size=? AND sha256=? AND status='OK'",(path,size,digest)).fetchone()
-              assert meta is not None
-              try:
-                  new=copy_verified(os.path.join(SOURCE,path),target,size,digest,meta[0],tick)
-                  if new:copied+=size
-                  status="OK";good+=1;goodbytes+=size
-              except OSError:
-                  status="ERROR";errors+=1
-              stage_db.execute("INSERT OR REPLACE INTO payloads VALUES (?,?,?,?,?)",(digest,size,path,status,int(time.time())))
-              n+=1;done+=size
-              if n%64==0 or time.monotonic()-last>=5:stage_db.commit();report();last=time.monotonic()
-              if errors>=5:
-                  stage_db.commit();report(state="STOPPED: repeated staging errors");raise RuntimeError("Repeated staging errors")
-          stage_db.commit();guard()
-          report(state="STAGING COMPLETE" if not errors else "STAGING COMPLETE WITH ERRORS")
-          print(f"SSD4_LOCAL_STAGE_COMPLETE verified={good} bytes={goodbytes} copied={copied} errors={errors}")
-          PY
-          chmod 700 "$W/local-stage.py"
-          python3 -m py_compile "$W/local-stage.py"
-          python3 "$W/local-stage.py" --test
-          systemd-run --unit=immich-ssd4-local-stage --property=Nice=15 --property=IOSchedulingClass=idle --property=CPUQuota=100% --property=RemainAfterExit=yes /usr/bin/python3 "$W/local-stage.py"
-          sleep 2
           systemctl show immich-ssd4-local-stage -p SubState -p Result -p MainPID
-          cat "$W/local-stage-progress.txt"
+          cat /var/lib/immich-recovery/ssd4-backup-index/local-stage-progress.txt
+          findmnt -n -o SOURCE,TARGET,OPTIONS -M /mnt/ssd4-backup-ro
           REMOTE
           
