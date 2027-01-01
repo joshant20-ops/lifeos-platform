@@ -12,75 +12,48 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Quantify stale derivative references and live job queues
+      - name: Measure actual preview-processing backlog and available capacity
         shell: bash
         run: |
           set -eu
           test "$(hostname -s)" = Docker
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
           set -eu
+          echo ==== TOWER_RESOURCES ====
+          lscpu | grep -E '^(CPU\(s\)|Core\(s\) per socket|Thread\(s\) per core|Socket\(s\)|Model name):'
+          free -h; uptime
+          qm list
+          qm config 101 | grep -E '^(cores|vcpus|sockets|memory|balloon|cpu|cpulimit|hotplug|onboot|hostpci[0-9]+):' || true
           script=$(cat <<'GUEST'
           set -Eeuo pipefail
           test "$(hostname -s)" = ImmichDebian12VM
-          /usr/local/sbin/immich-recovery-mount-guard
+          echo ==== CONTAINER_CPU_MEMORY ====
+          docker stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}}'
+          echo ==== QUEUE_DB ====
+          docker exec immich_redis redis-cli INFO keyspace
+          docker exec immich_redis redis-cli --scan --pattern '*:meta' | sort
+          echo ==== QUEUE_COUNTS ====
           python3 - <<'PY'
-          import json,subprocess,os,collections,pathlib
-          def query(sql):
-              return subprocess.check_output(['docker','exec','-i','immich_postgres','sh','-c','psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At'],input=sql.encode(),timeout=40).decode().splitlines()
-          roots={'thumbs','encoded-video'}
-          existing=set()
-          for top in roots:
-              root=pathlib.Path('/mnt/immich/library')/top
-              for d,ds,fs in os.walk(root):
-                  for f in fs:
-                      existing.add(str((pathlib.Path(d)/f).relative_to('/mnt/immich/library')))
-          def normalize(p):
-              for pref in ('/data/','upload/','/usr/src/app/upload/'):
-                  if p.startswith(pref):return p[len(pref):]
-              return p.lstrip('/')
-          r=collections.Counter()
-          missing=collections.Counter()
-          asset_types={}
-          for line in query('SELECT json_build_object(\'id\',id,\'type\',type,\'video\',"encodedVideoPath") FROM asset WHERE "deletedAt" IS NULL;'):
-              j=json.loads(line);r['active_'+j['type']]+=1;asset_types[j['id']]=j['type']
-              if j['type']=='VIDEO' and j['video']:
-                  r['video_transcode_references']+=1
-                  if normalize(j['video']) in existing:r['video_transcode_present']+=1
-          for line in query('SELECT json_build_object(\'id\',f."assetId",\'type\',f.type,\'path\',f.path) FROM asset_file f JOIN asset a ON a.id=f."assetId" WHERE a."deletedAt" IS NULL;'):
-              j=json.loads(line);t=j['type'];k=t+'_'+asset_types[j['id']]
-              r[k+'_references']+=1
-              if normalize(j['path']) in existing:r[k+'_present']+=1
-              else:missing[k]+=1
-          print('ACTIVE_DERIVATIVE_COUNTS',json.dumps(r,sort_keys=True))
-          print('MISSING_REFERENCED_DERIVATIVES',json.dumps(missing,sort_keys=True))
-          c=json.loads(query("SELECT value FROM system_metadata WHERE key='system-config';")[0])
-          print('CONFIG_TOP_KEYS',sorted(c))
-          for k in ('ffmpeg','job'):
-              v=c.get(k,{})
-              if k=='ffmpeg':print('FFMPEG',json.dumps({x:v[x] for x in ('accel','accelDecode','transcode','targetResolution','preset','threads') if x in v}))
-              if k=='job':print('JOB_CONFIG',json.dumps(v))
+          import subprocess,re
+          def r(*args):return subprocess.check_output(['docker','exec','immich_redis','redis-cli','--raw',*args],text=True,timeout=15).strip()
+          for key in r('--scan','--pattern','*:meta').splitlines():
+              if not re.fullmatch(r'[a-zA-Z0-9_:-]+:meta',key):continue
+              q=key[:-5]
+              out={}
+              for typ,cmd in [('wait','LLEN'),('active','LLEN'),('paused','LLEN'),('delayed','ZCARD'),('failed','ZCARD'),('prioritized','ZCARD'),('completed','ZCARD')]:
+                  out[typ]=r(cmd,q+':'+typ)
+              print(q,out)
           PY
-          echo ==== BULLMQ_QUEUE_COUNTS ====
-          for key in $(docker exec immich_redis redis-cli --scan --pattern 'bull:*:meta' | sort); do
-              queue=$(printf '%s' "$key" | sed 's/:meta$//')
-              printf '%s ' "$queue"
-              for item in wait active delayed paused; do printf '%s=%s ' "$item" "$(docker exec immich_redis redis-cli LLEN "$queue:$item" | tr -d '\r')"; done
-              printf 'failed=%s\n' "$(docker exec immich_redis redis-cli ZCARD "$queue:failed" | tr -d '\r')"
-          done
-          echo ==== HISTORICAL_VIDEO_SOURCE_DECODE ====
-          python3 - <<'PY'
-          import subprocess,json
-          sql='SELECT json_build_object(\'p\',"originalPath") FROM asset WHERE "deletedAt" IS NULL AND type=\'VIDEO\' AND "fileCreatedAt" >= \'2025-03-13\' AND "fileCreatedAt" < \'2025-03-16\' LIMIT 5;'
-          rows=subprocess.check_output(['docker','exec','-i','immich_postgres','sh','-c','psql -X -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At'],input=sql.encode(),timeout=30)
-          ok=0
-          for line in rows.splitlines():
-              p=json.loads(line)['p']
-              r=subprocess.run(['docker','exec','immich_server','ffprobe','-v','error','-select_streams','v:0','-show_entries','stream=codec_name','-of','json',p],capture_output=True,timeout=10)
-              if not r.returncode and json.loads(r.stdout).get('streams'):ok+=1
-          print('VIDEO_ORIGINALS_READABLE',ok,'OF',len(rows.splitlines()))
-          PY
+          echo ==== TRANSCODE_ERRORS ====
+          docker logs --since 40m immich_server 2>&1 | python3 -c 'import sys,re,collections; c=collections.Counter(); pats={"cuda library missing":r"Cannot load libcuda|Could not dynamically load CUDA|CUDA_ERROR","NVENC init failed":r"Cannot init CUDA|No NVENC capable devices found|Error while opening encoder|Failed to initialise NVENC","unsupported decoder":r"Decoder .* not found|Unknown decoder","job failed":r"Unable to run job|Error running job|Job .* failed","original read ENOENT":r"ENOENT.*(?:/import-synology|/data/library|/data/upload)","derivative ENOENT":r"ENOENT.*(?:/data/thumbs|/data/encoded-video|upload/thumbs|upload/encoded-video)","permission":r"EACCES|EPERM","decode error":r"Invalid data found when processing input|Error while decoding"}; 
+          for l in sys.stdin:
+              for k,v in pats.items():
+                  if re.search(v,l,re.I):c[k]+=1
+          print(dict(c))'
+          echo ==== LIVE_GENERATED_COUNTS ====
+          for dir in thumbs encoded-video; do printf '%s files=' "$dir"; find "/mnt/immich/library/$dir" -type f ! -name .immich -printf '.' | wc -c; done
           GUEST
           )
-          result=$(qm guest exec 101 --timeout 120 -- /bin/bash -c "$script")
+          result=$(qm guest exec 101 --timeout 110 -- /bin/bash -c "$script")
           printf '%s\n' "$result" | python3 -c 'import json,sys; j=json.load(sys.stdin); print(j.get("out-data","")); print(j.get("err-data","")); assert j.get("exitcode")==0'
           REMOTE
