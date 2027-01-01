@@ -33,21 +33,22 @@ jobs:
               print('  '*level+q.get('variable','?'),json.dumps(p)[:1000])
               for a in s.get('attrs',[]):walk(a,level+1)
               for a in s.get('items',[]):walk(a,level+1)
-          for q in v['schema']['questions']:walk(q)
+          for q in v['schema']['questions']:
+              if q['variable'] in ('immich','run_as','resources'):walk(q)
           print('DEFAULT TOP-LEVEL',list(v.get('values',{})))
           print('DEFAULT STORAGE',json.dumps(v.get('values',{}).get('storage',{}))[:3000])
           m=mid('core.get_methods')
           for k in sorted(m):
               if k in ('docker.update','pool.snapshot.create','pool.snapshot.clone','app.create','app.update','app.stop','app.start','filesystem.setacl','filesystem.setperm','filesystem.chown') or ('app.' in k and any(x in k for x in ('exec','console','container','backup'))):
                   print('API', k, json.dumps(m[k].get('accepts',[]))[:1600])
-          assert mid('system.version')=='TrueNAS-SCALE-24.10.2.4'
+          assert subprocess.check_output(['midclt','call','system.version']).decode().strip()=='TrueNAS-SCALE-24.10.2.4'
           p=mid('pool.query','[["name","=","MediaPool4TB"]]')
           assert len(p)==1 and p[0]['healthy'] and p[0]['free']>2*1024**4
           assert mid('app.query')==[]
           cfg=mid('docker.config')
           assert cfg['pool'] in (None,'MediaPool4TB')
           if cfg['pool'] is None:
-              print('APPS_POOL_PREPARATION_JOB',mid('docker.update','{"pool":"MediaPool4TB"}'))
+              print('APPS_POOL_PREPARATION_JOB',mid('docker.update',json.dumps({'pool':'MediaPool4TB','enable_image_updates':cfg['enable_image_updates'],'nvidia':cfg['nvidia']})))
           else: print('APPS_POOL_ALREADY_CONFIGURED')
           PY
           NAS
