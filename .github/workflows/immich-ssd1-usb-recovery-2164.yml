@@ -12,52 +12,118 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Classify prior homes inventory and mount shared photo source read-only
+      - name: Queue remaining home media transfer and start shared-photo read-only inventory
         shell: bash
         run: |
           set -Eeuo pipefail
+          umask 077
           test "$(hostname -s)" = Docker
-          echo '=== Homes media inventory (existing Dec 30 metadata, no content copied) ==='
-          sudo -n /usr/bin/python3 - <<'PY'
-          import collections, pathlib
-          ext=set("avif bmp gif heic heif jp2 j2k jfif jpeg jpg jpe insp jxl mpo png psd raw rw2 svg tif tiff webp 3gp 3gpp avi flv m4v mkv mts m2ts m2t ts mp4 insv mpg mpe mpeg mxf mov webm wmv arw cr2 cr3 dng nef nrw orf pef raf sr2 srf srw x3f 3fr erf kdc dcr mef mos mrw rwl iiq bay ciff crw".split())
-          totals=collections.defaultdict(lambda:[0,0])
-          p=pathlib.Path('/var/lib/immich-recovery/nas-sizes-v2.dat')
-          root=b'/mnt/synology/'
-          for entry in p.read_bytes().split(b'\0'):
-              if not entry: continue
-              size,path=entry.split(b'\t',1)
-              if not path.startswith(root): continue
-              rel=path[len(root):].split(b'/')
-              if len(rel)<2 or any(x.startswith(b'.') or x in (b'@eaDir',b'@tmp',b'#recycle') for x in rel): continue
-              if pathlib.PurePosixPath(path.decode('utf-8','surrogateescape')).suffix.lower().lstrip('.') not in ext: continue
-              k=rel[0].decode('utf-8','replace')
-              if k=='Joshan' and len(rel)>2 and rel[1]==b'Photos': k='Joshan/Photos (current job)'
-              totals[k][0]+=1; totals[k][1]+=int(size)
-          for k,(n,b) in sorted(totals.items(),key=lambda x:-x[1][1]):
-              print(f'{k:30} {n:9,d} files  {b/2**30:10.2f} GiB')
-          print(f"TOTAL: {sum(x[0] for x in totals.values()):,} files {sum(x[1] for x in totals.values())/2**30:.2f} GiB")
-          PY
+          W="$HOME/.local/state/ssd4-recovery"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          test "$(loginctl show-user "$(id -un)" -p Linger --value)" = yes
+          test -s "$W/media-only.filter"
+          test "$(systemctl --user show immich-synology-homes-v4 -p MainPID --value)" = 0
+          cat > "$W/homes-media-restore.sh" <<'SH'
+          #!/bin/bash
+          set -Eeuo pipefail
+          umask 077
+          W="$HOME/.local/state/ssd4-recovery"
+          M="$W/new-nfs"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          exec >> "$W/homes-media-restore.log" 2>&1
+          trap 'echo "FAILED_LINE=$LINENO $(date -Is)"' ERR
+          test "$(hostname -s)" = Docker
+          echo "WAITING_FOR_INITIAL_MEDIA_COPY $(date -Is)"
+          for i in $(seq 1 960); do
+            state=$(systemctl --user show immich-synology-media-v3 -p SubState --value)
+            result=$(systemctl --user show immich-synology-media-v3 -p Result --value)
+            test "$result" = success
+            if test "$state" = exited; then break; fi
+            test "$state" = running
+            sleep 30
+          done
+          test "$state" = exited
+          grep -q '^MEDIA_CHECKSUM_VERIFIED ' "$W/nas-restore-media.log"
+          guard() {
+            test "$(findmnt -n -t nfs4 -o SOURCE -M "$M")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
+            test "$(findmnt -n -t nfs4 -o SOURCE -M /mnt/synology)" = '192.168.0.202:/volume1/homes'
+          }
+          failures=0
+          for person in Joshan Arpana Preanka Bharat admin; do
+            guard
+            src="/mnt/synology/$person/"
+            dst="$M/import-synology/$person/"
+            sudo -n /usr/bin/test -d "$src" || { echo "UNAVAILABLE_USER=$person"; failures=$((failures+1)); continue; }
+            sudo -n /usr/bin/mkdir -p "$dst"
+            opts=(--no-links --no-devices --no-specials --exclude='.*' --exclude='#recycle/' --exclude='@tmp/' --exclude='@eaDir/' --exclude='.immich-rsync-partial/')
+            if test "$person" = Joshan; then opts+=(--exclude='/Photos/'); fi
+            # The personal Photos subtree already has its independently verified copy.
+            echo "HOME_MEDIA_COPY_STARTED $person $(date -Is)"
+            if sudo -n /usr/bin/rsync -rtm --ignore-existing --partial-dir=.immich-rsync-partial "${opts[@]}" --filter="merge $W/media-only.filter" --no-inc-recursive --info=progress2,stats2 --human-readable --bwlimit=20000 "$src" "$dst"; then
+              guard
+              if sudo -n /usr/bin/rsync -rcnm "${opts[@]}" --filter="merge $W/media-only.filter" --out-format='%i' "$src" "$dst" > "$W/homes-$person-verify.txt" && test ! -s "$W/homes-$person-verify.txt"; then
+                echo "HOME_MEDIA_CHECKSUM_VERIFIED $person $(date -Is)"
+              else
+                echo "HOME_MEDIA_VERIFICATION_FAILED $person"; failures=$((failures+1))
+              fi
+            else
+              echo "HOME_MEDIA_COPY_FAILED $person"; failures=$((failures+1))
+            fi
+          done
+          echo "HOME_MEDIA_FINISHED failures=$failures $(date -Is)"
+          test "$failures" = 0
+          SH
+          chmod 700 "$W/homes-media-restore.sh"
+          bash -n "$W/homes-media-restore.sh"
+          systemd-run --user --unit=immich-synology-homes-v4 --setenv=HOME="$HOME" --property=Nice=19 --property=RemainAfterExit=yes /bin/bash "$W/homes-media-restore.sh"
+          sleep 2
+          systemctl --user show immich-synology-homes-v4 -p SubState -p Result -p MainPID
+          tail -2 "$W/homes-media-restore.log"
+          # Scan shared photo source inside the existing held guest, with only metadata counters.
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
           set -Eeuo pipefail
           test "$(hostname -s)" = TowerPC
-          test "$(qm status 101)" = 'status: running'
-          result=$(qm guest exec 101 --timeout 60 -- /bin/bash -c '
+          result=$(qm guest exec 101 --timeout 45 -- /bin/bash -c '
             set -Eeuo pipefail
+            umask 077
             test ! -e /etc/immich-recovery/allow-start
             ! systemctl is-active --quiet docker.service
-            test -f /root/.smbcredentials_synology
             M=/mnt/synology-photo-ro
-            mkdir -p "$M"
-            if ! mountpoint -q "$M"; then
-              mount -t cifs //192.168.0.202/photo "$M" -o ro,credentials=/root/.smbcredentials_synology,vers=3.0,sec=ntlmssp,nosuid,nodev,noexec
-            fi
             test "$(findmnt -n -o SOURCE -M "$M")" = //192.168.0.202/photo
             findmnt -n -o OPTIONS -M "$M" | grep -Eq "(^|,)ro(,|$)"
-            findmnt -n -o SOURCE,FSTYPE,TARGET -M "$M"
-            df -h "$M"
-            echo PHOTO_SHARE_READ_ONLY_READY
+            mkdir -p /var/lib/immich-recovery
+            cat > /var/lib/immich-recovery/photo-inventory.py <<PY
+          import os, pathlib, stat, time
+          root="/mnt/synology-photo-ro"
+          allowed=set("avif bmp gif heic heif jp2 j2k jfif jpeg jpg jpe insp jxl mpo png psd raw rw2 svg tif tiff webp 3gp 3gpp avi flv m4v mkv mts m2ts m2t ts mp4 insv mpg mpe mpeg mxf mov webm wmv arw cr2 cr3 dng nef nrw orf pef raf sr2 srf srw x3f 3fr erf kdc dcr mef mos mrw rwl iiq bay ciff crw".split())
+          n=total=errors=0
+          def error(e):
+              global errors
+              errors+=1
+          def report():
+              p=pathlib.Path("/var/lib/immich-recovery/shared-photo-inventory.progress")
+              q=p.with_suffix(".tmp")
+              q.write_text(f"Media files: {n:,}; Media bytes: {total:,}; GiB: {total/2**30:.2f}; errors: {errors}\n")
+              q.replace(p)
+          for d,dirs,files in os.walk(root,followlinks=False,onerror=error):
+              dirs[:]=[x for x in dirs if not x.startswith(".") and x not in ("@eaDir","@tmp","#recycle") and not os.path.islink(os.path.join(d,x))]
+              for f in files:
+                  if f.startswith(".") or pathlib.Path(f).suffix.lower().lstrip(".") not in allowed: continue
+                  try:
+                      s=os.stat(os.path.join(d,f),follow_symlinks=False)
+                      if not stat.S_ISREG(s.st_mode): continue
+                      n+=1; total+=s.st_size
+                  except OSError: errors+=1
+                  if n%500==0: report()
+          report()
+          if errors: raise SystemExit(1)
+          pathlib.Path("/var/lib/immich-recovery/shared-photo-inventory.complete").write_text(str(total)+"\n")
+          PY
+            test "$(systemctl show immich-shared-photo-inventory -p MainPID --value)" = 0
+            systemd-run --unit=immich-shared-photo-inventory --property=Nice=19 --property=RemainAfterExit=yes /usr/bin/python3 /var/lib/immich-recovery/photo-inventory.py
+            sleep 2
+            systemctl show immich-shared-photo-inventory -p SubState -p Result -p MainPID
           ')
           printf '%s\n' "$result"
-          python3 -c 'import json,sys; j=json.load(sys.stdin); assert j.get("exitcode")==0 and "PHOTO_SHARE_READ_ONLY_READY" in j.get("out-data","")' <<< "$result"
+          python3 -c 'import json,sys; j=json.load(sys.stdin); assert j.get("exitcode")==0' <<< "$result"
           REMOTE
