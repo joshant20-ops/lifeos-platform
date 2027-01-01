@@ -12,7 +12,7 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Diagnose GPU startup failure without changing other workloads
+      - name: Switch only Immich server and inference to local CPU runtime
         shell: bash
         run: |
           set -eu
@@ -20,23 +20,46 @@ jobs:
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
           set -eu
           script=$(cat <<'GUEST'
-          set -eu
+          set -Eeuo pipefail
           test "$(hostname -s)" = ImmichDebian12VM
+          /usr/local/sbin/immich-recovery-mount-guard
+          findmnt -n -o OPTIONS -M /mnt/immich/import-synology | grep -Eq '(^|,)ro(,|$)'
           cd /opt/immich
-          docker compose config --format json | python3 -c 'import sys,json; j=json.load(sys.stdin); print(json.dumps({k:{p:v[p] for p in ("image","runtime","devices","gpus","deploy","extends","volumes","restart") if p in v} for k,v in j["services"].items()},indent=2))'
-          echo COMPOSE_GPU_DIRECTIVES
-          grep -nEi 'extends|hwaccel|nvidia|gpus:|devices:|runtime:|cuda|deploy:|resources:|reservations:|capabilities:' docker-compose.yml || true
-          echo HARDWARE
-          command -v nvidia-smi && nvidia-smi -L || true
-          command -v lspci && lspci -nn | grep -Ei 'vga|3d|nvidia' || true
-          ls -l /dev/nvidia* 2>/dev/null || true
-          docker ps -a --format '{{.Names}} {{.Status}}'
-          echo LOCAL_IMAGES
-          docker image ls --format '{{.Repository}}:{{.Tag}} {{.ID}}' | grep -E 'immich|redis|postgres' || true
-          echo MASK
-          findmnt -n -o SOURCE,OPTIONS -M /mnt/immich/import-synology
+          W=/var/lib/immich-recovery
+          test ! -e "$W/docker-compose.before-cpu.yml"
+          cp -a docker-compose.yml "$W/docker-compose.before-cpu.yml"
+          docker info --format 'DefaultRuntime={{.DefaultRuntime}} Runtimes={{json .Runtimes}}' | cut -c1-500
+          for img in ghcr.io/immich-app/immich-server:release ghcr.io/immich-app/immich-machine-learning:release ghcr.io/immich-app/immich-machine-learning:release-cuda; do
+              docker image inspect "$img" --format '{{.Id}} version={{index .Config.Labels "org.opencontainers.image.version"}}'
+          done
+          python3 - <<'PY'
+          import pathlib
+          p=pathlib.Path('docker-compose.yml')
+          s=p.read_text()
+          for key in ('immich-server','immich-machine-learning'):
+              needle='  '+key+':\n'
+              assert s.count(needle)==1
+              s=s.replace(needle,needle+'    runtime: runc\n')
+          old='ghcr.io/immich-app/immich-machine-learning:${IMMICH_VERSION:-release}-cuda'
+          assert s.count(old)==1
+          s=s.replace(old,old.removesuffix('-cuda'))
+          # Remove CUDA injection requests; preserve all unrelated environment settings.
+          s=''.join(line for line in s.splitlines(keepends=True) if not any(x in line for x in ('NVIDIA_VISIBLE_DEVICES=','NVIDIA_DRIVER_CAPABILITIES=')))
+          p.write_text(s)
+          PY
+          docker compose config --quiet
+          docker compose config --format json | python3 -c 'import json,sys; s=json.load(sys.stdin)["services"]; assert s["immich-server"]["runtime"]==s["immich-machine-learning"]["runtime"]=="runc"; assert s["immich-machine-learning"]["image"]=="ghcr.io/immich-app/immich-machine-learning:release"; print("CPU_CONFIG_VALID")'
+          docker compose up -d --no-deps --pull never --force-recreate immich-server immich-machine-learning
+          docker inspect immich_server | python3 -c 'import json,sys; j=json.load(sys.stdin)[0]; m={x["Destination"]:x for x in j["Mounts"]}; assert m["/import-synology"]["Source"]=="/mnt/immich/Shared" and not m["/import-synology"]["RW"]; assert m["/data"]["Source"]=="/mnt/immich/library" and m["/data"]["RW"]; print("SERVER_MOUNTS_VERIFIED"); assert j["HostConfig"]["Runtime"]=="runc"'
+          umount /mnt/immich/import-synology
+          for unit in docker.service immich.service; do
+              rm "/etc/systemd/system/$unit.d/97-immich-private-staging-transition.conf"
+          done
+          systemctl daemon-reload
+          echo PRIVATE_STAGING_NOT_EXPOSED
+          docker ps -a --format '{{.Names}} {{.Status}} {{.Ports}}'
           GUEST
           )
-          result=$(qm guest exec 101 --timeout 60 -- /bin/bash -c "$script")
+          result=$(qm guest exec 101 --timeout 100 -- /bin/bash -c "$script")
           printf '%s\n' "$result" | python3 -c 'import json,sys; j=json.load(sys.stdin); print(j.get("out-data","")); print(j.get("err-data","")); assert j.get("exitcode")==0'
           REMOTE
