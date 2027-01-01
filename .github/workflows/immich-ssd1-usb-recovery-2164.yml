@@ -19,7 +19,7 @@ jobs:
           umask 077
           W="$HOME/.local/state/ssd4-recovery"
           N=/mnt/synology/Joshan/.immich-recovery-2164
-          test "$(findmnt -n -T "$N" -o SOURCE)" = '192.168.0.202:/volume1/homes'
+          findmnt -rn -t nfs,nfs4 -o SOURCE,TARGET | grep -Fx "192.168.0.202:/volume1/homes /mnt/synology"
           test -d "$N"
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@TowerPC.Tailor 'sudo -n bash -s' > "$N/retirement-first-batch.json.partial" <<'TOWER'
           set -Eeuo pipefail
