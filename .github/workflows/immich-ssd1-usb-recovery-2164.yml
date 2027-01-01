@@ -1,4 +1,4 @@
-name: TrueNAS guest storage inspection (#2164)
+name: TrueNAS management reachability (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -10,43 +10,40 @@ concurrency:
 jobs:
   inspect:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 3
+    timeout-minutes: 2
     steps:
-      - name: Inspect TrueNAS guest and replacement drive without modifying storage
+      - name: Probe only VM100 known MAC and observed link-local IP
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
+          echo PI_KNOWN_NEIGHBOUR
+          ip neigh show | grep -iF 'bc:24:11:ef:3b:09' || true
+          echo PI_NAME_RESOLUTION
+          getent ahostsv4 truenas truenas-scale truenas.tailor truenas.local || true
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'REMOTE'
           set -Eeuo pipefail
           test "$(hostname -s)" = TowerPC
-          sudo -n /usr/sbin/qm status 100
-          sudo -n /usr/sbin/qm status 101
-          C="$HOME/.local/state/ssd4-recovery/pre-ssd3-truenas-20270101"
-          test "$(grep -c ': OK$' "$C/backup-verification.log")" = 6
-          echo BACKUPS_VERIFIED
-          D=/dev/disk/by-id/ata-WDC_WD40EFZZ-68CPAN0_WD-WX12DA6KKD29
-          lsblk -o NAME,SIZE,RO,MODEL,SERIAL,FSTYPE,MOUNTPOINTS "$D"
-          echo VM100_CONFIG
-          sudo -n /usr/sbin/qm config 100 | grep -E '^(agent|name|scsi[01]|net0|onboot):'
-          echo VM101_CONFIG
-          sudo -n /usr/sbin/qm config 101 | grep -E '^(agent|name|virtio0|net0|onboot):'
-          echo GUEST_AGENT
-          if timeout 12 sudo -n /usr/sbin/qm agent 100 ping; then
-            timeout 12 sudo -n /usr/sbin/qm agent 100 network-get-interfaces || true
-            echo GUEST_DISK_QUERY
-            timeout 20 sudo -n /usr/sbin/qm guest exec 100 -- /usr/bin/lsblk -b -o NAME,SIZE,TYPE,FSTYPE,MODEL,SERIAL,MOUNTPOINTS || true
-            echo GUEST_POOL_QUERY
-            timeout 20 sudo -n /usr/sbin/qm guest exec 100 -- /usr/sbin/zpool status || true
-            echo GUEST_MANAGED_POOL_QUERY
-            timeout 20 sudo -n /usr/sbin/qm guest exec 100 -- /usr/bin/midclt call pool.query '[]' '{"select":["id","name","status","path"]}' || true
-            echo GUEST_UNUSED_DISKS
-            timeout 20 sudo -n /usr/sbin/qm guest exec 100 -- /usr/bin/midclt call disk.get_unused || true
-          else
-            echo GUEST_AGENT_UNAVAILABLE
-          fi
-          echo KNOWN_GUEST_NEIGHBOUR
-          MAC=$(sudo -n /usr/sbin/qm config 100 | sed -nE 's/^net0: [^=]+=([0-9A-Fa-f:]{17}).*/\1/p')
-          if test -n "$MAC"; then ip neigh show | grep -iF "$MAC" || true; fi
-          getent ahostsv4 truenas truenas-scale truenas.tailor || true
+          test "$(sudo -n /usr/sbin/qm status 100)" = 'status: running'
+          test "$(sudo -n /usr/sbin/qm status 101)" = 'status: stopped'
+          sudo -n /usr/sbin/qm config 100 | grep -E '^(net0|serial[0-3]|agent):'
+          V6='fe80::be24:11ff:feef:3b09'
+          echo GUEST_LINK_LOCAL_PING
+          ping -6 -I vmbr0 -c 2 -W 2 "$V6" || true
+          echo GUEST_NEIGHBOUR
+          ip neigh show | grep -iF 'bc:24:11:ef:3b:09' || true
+          echo GUEST_HTTP_REACHABILITY
+          curl --noproxy '*' -g -sS --max-time 6 -o /dev/null -w 'HTTP=%{http_code}\n' "http://[$V6%25vmbr0]/" || true
+          # Reachability only, no credentials or authorization headers.
+          curl --noproxy '*' -g -k -sS --max-time 6 -o /dev/null -w 'HTTPS=%{http_code}\n' "https://[$V6%25vmbr0]/" || true
+          echo TRUSTED_MANAGEMENT_HOST_RECORDS
+          for h in truenas truenas-scale truenas.tailor truenas.local "$V6%vmbr0"; do
+            if ssh-keygen -F "$h" >/dev/null 2>&1; then printf 'Trusted SSH host record: %s\n' "$h"; fi
+          done
+          for ip in $(ip -4 neigh show | awk 'tolower($0) ~ /bc:24:11:ef:3b:09/ {print $1}'); do
+            echo "Observed IPv4: $ip"
+            curl --noproxy '*' -sS --max-time 5 -o /dev/null -w 'HTTP=%{http_code}\n' "http://$ip/" || true
+            curl --noproxy '*' -k -sS --max-time 5 -o /dev/null -w 'HTTPS=%{http_code}\n' "https://$ip/" || true
+            if ssh-keygen -F "$ip" >/dev/null 2>&1; then echo "Trusted SSH host record: $ip"; fi
+          done
           REMOTE
