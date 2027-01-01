@@ -21,7 +21,7 @@ jobs:
           echo
           findmnt -n -o SOURCE,OPTIONS /mnt/synology
           for u in immich-synology-media-v3 immich-synology-homes-v4 immich-synology-shared-queue; do
-            echo "$u $(systemctl --user show "$u" -p SubState --value)"
+            echo "$u $(XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user show "$u" -p SubState --value)"
           done
           python3 - <<'PY'
           import os,json,collections
@@ -55,7 +55,7 @@ jobs:
           import sqlite3
           d=sqlite3.connect('file:/var/lib/immich-recovery/ssd4-backup-index/backup-sha256.sqlite?mode=ro',uri=True)
           print('BACKUP_OK',d.execute("select count(*) from files where status='OK'").fetchone()[0])
-          print('BACKUP_META_KEYS', [r[0] for r in d.execute('select key from meta')])
+          print('BACKUP_META_SCHEMA', [r[1] for r in d.execute('pragma table_info(meta)')])
           PY
           D="$P/.native-migration-2164/restore-helper/retirement-audit-v1"
           install -d -m 0700 -o 999 -g 999 "$D"
