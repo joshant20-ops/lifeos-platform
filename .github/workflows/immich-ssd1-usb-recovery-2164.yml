@@ -12,84 +12,25 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Verify all Arpana SSD4 media and resume NAS-only queue
+      - name: Measure current remaining Synology transfer
         shell: bash
         run: |
-          set -Eeuo pipefail
+          set -eu
           test "$(hostname -s)" = Docker
           W="$HOME/.local/state/ssd4-recovery"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          test "$(systemctl --user show immich-synology-homes-v4 -p MainPID --value)" = 0
-          test "$(systemctl --user show immich-synology-shared-queue -p MainPID --value)" = 0
-          test "$(findmnt -n -t nfs4 -o SOURCE -M "$W/new-nfs")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
-          set -eu
-          D=/dev/disk/by-id/ata-P3-2TB_9P50427000681
-          N=/home/joshan/.local/state/ssd4-recovery/new-nfs
-          test "$(hostname -s)" = TowerPC
-          test "$(blockdev --getro "$D")" = 1
-          test "$(blockdev --getro "$D-part1")" = 1
-          test "$(findmnt -n -o SOURCE -M /mnt/ssd4-backup-ro)" = "$(readlink -f "$D-part1")"
-          test "$(findmnt -n -t nfs4 -o SOURCE -M "$N")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
-          python3 - "$N" <<'PY'
-          import sqlite3,pathlib,sys,collections,json,base64,os,stat,time
-          w=pathlib.Path('/var/lib/immich-recovery/ssd4-backup-index')
-          n=pathlib.Path(sys.argv[1])
-          db=sqlite3.connect((w/'backup-sha256.sqlite').as_uri()+'?mode=ro',uri=True)
-          stage=sqlite3.connect((w/'local-stage.sqlite').as_uri()+'?mode=ro',uri=True)
-          meta=dict(db.execute('select * from meta'))
-          assert meta['identity']=='1623b3a5-ce5c-4540-ae44-a7b7f66ad754:9P50427000681:media-clean-v1' and int(meta['hash_complete'])>0
-          ok=set(stage.execute("select sha256,size from payloads where status='OK'"))
-          manifest={}
-          for l in (n/'.ssd4-content-stage-2164/materialized.jsonl').open():
-              j=json.loads(l)
-              if j['scope']=='Arpana':manifest[base64.b64decode(j['relative_b64'],validate=True)]=j
-          counts=collections.Counter();sizes=collections.Counter()
-          prefix=b'Tailor_1/homes/Arpana/'
-          root=os.fsencode(n/'import-synology/Arpana')
-          assert os.path.realpath(root)==root
-          for p,s,h,status in db.execute('select path,size,sha256,status from files'):
-              if not p.startswith(prefix):continue
-              rel=p[len(prefix):]
-              assert all(x not in (b'',b'.',b'..') for x in rel.split(b'/'))
-              state='unverified'
-              j=manifest.get(rel)
-              if status=='OK' and (h,s) in ok and j and j['size']==s and bytes.fromhex(j['sha256'])==h:
-                  dest=root+b'/'+rel
-                  try:
-                      a=os.stat(dest,follow_symlinks=False)
-                      if stat.S_ISREG(a.st_mode) and (a.st_size,a.st_mtime_ns,a.st_ctime_ns,a.st_ino)==(s,j['dst_mtime_ns'],j['dst_ctime_ns'],j['dst_ino']):state='verified'
-                  except OSError:pass
-              counts[state]+=1;sizes[state]+=s
-          print('SSD4 ARPANA',[(k,v,sizes[k]) for k,v in counts.items()])
-          assert counts['verified']>0 and counts['unverified']==0
-          report={'state':'COMPLETE','files':counts['verified'],'bytes':sizes['verified'],'unverified':0,'checked_at':time.strftime('%Y-%m-%dT%H:%M:%S%z'),'source':'SSD4 verified SHA256 and unchanged materialized destination'}
-          p=w/'arpana-ssd4-complete.json'
-          t=p.with_suffix('.tmp');t.write_text(json.dumps(report)+'\n');os.replace(t,p)
-          PY
-          REMOTE
-          # Existing NAS-only copy excludes unchanged verified reused files and retains partials.
-          python3 - "$W" <<'PY'
-          import pathlib,sys
-          w=pathlib.Path(sys.argv[1])
-          s=(w/'homes-media-priority-2164.sh').read_text()
-          old='for person in Preanka Bharat Arpana admin; do'
-          assert s.count(old)==1 and '--ignore-existing --partial-dir=.immich-rsync-partial' in s
-          assert '--remove-source-files' not in s and '--delete' not in s
-          s=s.replace(old,'for person in Arpana admin; do')
-          p=w/'homes-media-arpana-resume-2164.sh';p.write_text(s);p.chmod(0o700)
-          PY
-          bash -n "$W/homes-media-arpana-resume-2164.sh"
-          systemctl --user reset-failed immich-synology-homes-v4 immich-synology-shared-queue 2>/dev/null || true
-          for i in $(seq 1 20); do
-              a=$(systemctl --user show immich-synology-homes-v4 -p LoadState --value)
-              b=$(systemctl --user show immich-synology-shared-queue -p LoadState --value)
-              if test "$a" = not-found && test "$b" = not-found; then break; fi
-              sleep 1
-          done
-          test "$a" = not-found && test "$b" = not-found
-          systemd-run --user --unit=immich-synology-homes-v4 --setenv=HOME="$HOME" --property=Nice=19 --property=RemainAfterExit=yes /bin/bash "$W/homes-media-arpana-resume-2164.sh"
-          systemd-run --user --unit=immich-synology-shared-queue --setenv=HOME="$HOME" --property=Nice=19 --property=RemainAfterExit=yes /bin/bash "$W/shared-photo-queue.sh"
-          sleep 3
+          date -Is
+          python3 "$W/immich-transfer-status.py"
+          echo "=== Home queue status ==="
           systemctl --user show immich-synology-homes-v4 immich-synology-shared-queue -p Id -p SubState -p Result
-          echo ARPANA_SSD_COMPLETE_NAS_REMAINDER_RESUMED
+          grep -aE '^(HOME_MEDIA_|LOCAL_REUSED_|WAITING_|CLEAN_MEDIA=)' "$W/homes-media-restore.log" | tail -24
+          echo "=== Shared queue checkpoints ==="
+          grep -aE '^(SHARED_|HOME_JOBS_|WAITING_|CLEAN_MEDIA=|LOCAL_REUSED_)' "$W/shared-photo-queue.log" | tail -15 || true
+          echo "=== Prepared network lists and existing destination counts ==="
+          python3 - "$W" <<'PY'
+          import pathlib,sys,os,collections
+          w=pathlib.Path(sys.argv[1])
+          for p in sorted(w.glob('homes-*-clean-files.dat*')):
+              if p.name.endswith('.tmp'):continue
+              print(p.name,p.read_bytes().count(b'\0'),p.stat().st_mtime)
+          PY
