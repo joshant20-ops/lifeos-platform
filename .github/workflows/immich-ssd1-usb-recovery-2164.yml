@@ -12,7 +12,7 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 5
     steps:
-      - name: Verify Apps pool setup and inspect actual container template
+      - name: Snapshot the replacement dataset and prepare an isolated ZFS clone
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -20,20 +20,32 @@ jobs:
           W="$HOME/.local/state/ssd4-recovery"
           ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'bash -s' <<'NAS'
           set -Eeuo pipefail
-          echo ==== APPS POOL JOB ====
-          midclt call core.get_jobs '[["id","=",1461]]' | python3 -c 'import json,sys; d=json.load(sys.stdin); print([{k:x.get(k) for k in ("id","state","progress","error")} for x in d])'
-          midclt call docker.config | python3 -c 'import json,sys; d=json.load(sys.stdin); print({k:d.get(k) for k in ("pool","dataset","nvidia")})'
-          midclt call docker.status || true
-          echo ==== APP CATALOG TEMPLATE ====
-          C=/var/run/middleware/ix-apps/catalogs/trains/community/immich/1.16.0
-          find "$C" -maxdepth 2 -type f -print | head -25
-          for f in "$C"/templates/docker-compose.yaml "$C"/templates/docker-compose.yml; do
-            if test -r "$f"; then grep -nE 'pgvecto|vectorchord|POSTGRES|DB_|storage|/data|/cache|additional_env|additional_storage|depends_on|service|mount_path' "$f" | head -120; fi
-          done
-          echo ==== APP ACCESS ====
-          docker ps --format '{{.Names}}' 2>&1 | head -5 || true
-          echo ==== SNAPSHOT API ====
-          midclt call core.get_methods | python3 -c 'import json,sys; j=json.load(sys.stdin); print([(k,j[k].get("accepts",[])) for k in j if k in ("zfs.snapshot.create","zfs.snapshot.clone","pool.snapshot.create","pool.snapshot.clone")])'
-          echo ==== DATASET ACL ====
-          midclt call filesystem.getacl /mnt/MediaPool4TB/Immich | python3 -c 'import json,sys; d=json.load(sys.stdin); print({k:d.get(k) for k in ("acltype","uid","gid","trivial")})'
+          python3 - <<'PY'
+          import json,subprocess,os
+          def mid(*a):
+              raw=subprocess.check_output(['midclt','call',*a]).decode().strip()
+              try:return json.loads(raw)
+              except json.JSONDecodeError:return raw
+          src='MediaPool4TB/Immich'
+          dest='MediaPool4TB/ImmichNativeStage2164'
+          snap=src+'@native-stage-2164'
+          assert mid('docker.config')['pool']=='MediaPool4TB'
+          assert mid('app.query')==[]
+          assert mid('pool.query','[["name","=","MediaPool4TB"]]')[0]['healthy']
+          assert not mid('pool.dataset.query',json.dumps([['id','=',dest]]))
+          assert not mid('zfs.snapshot.query',json.dumps([['name','=',snap]]))
+          mid('zfs.snapshot.create',json.dumps({'dataset':src,'name':'native-stage-2164','recursive':False}))
+          print('SNAPSHOT_CREATED',snap)
+          mid('zfs.snapshot.clone',json.dumps({'snapshot':snap,'dataset_dst':dest}))
+          print('CLONE_CREATED',dest)
+          d=mid('pool.dataset.query',json.dumps([['id','=',dest]]))
+          assert len(d)==1 and d[0]['mountpoint']=='/mnt/'+dest
+          base='/mnt/'+dest
+          # Only isolated clone's two app-facing paths; existing production and private staged folders untouched.
+          for n in ('library','Shared'):
+              p=base+'/'+n
+              assert os.path.isdir(p) and not os.path.islink(p) and os.path.realpath(p)==p
+              print('CLONE_CHOWN_JOB',n,mid('filesystem.chown',json.dumps({'path':p,'uid':568,'gid':568,'options':{'recursive':True,'traverse':False}})))
+          print('CLONE_READY_FOR_PERMISSION_JOBS')
+          PY
           NAS
