@@ -1,4 +1,4 @@
-name: Verify host GPU prerequisites for safe remote Immich ML (#2164)
+name: Audit generated thumbnails and video files (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,34 +8,73 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  gpu:
+  audit:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 3
+    timeout-minutes: 5
     steps:
-      - name: Inspect existing GPU runtime without modifying engineering services
+      - name: Check derivative files without changing media
         shell: bash
         run: |
           set -Eeuo pipefail
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@TowerPC.Tailor 'sudo -n bash -s' <<'TOWER'
-          set -Eeuo pipefail
-          test "$(hostname -s)" = TowerPC
-          echo GPU_DRIVER
-          nvidia-smi --query-gpu=name,driver_version,compute_cap,memory.total,memory.used --format=csv,noheader || true
-          echo GPU_CLIENT_COUNT
-          nvidia-smi --query-compute-apps=pid --format=csv,noheader,nounits 2>/dev/null | grep -cE '^[0-9]+$' || true
-          echo HOST_DOCKER
-          if command -v docker >/dev/null; then
-            docker info --format '{{json .Runtimes}}' 2>/dev/null | python3 -c 'import json,sys; print("RUNTIME_NAMES",list(json.load(sys.stdin)))' || true
-            docker ps --format '{{.Image}}' 2>/dev/null | grep -Ei 'immich|ollama|cuda|nvidia' || true
-          else echo HOST_DOCKER_NOT_INSTALLED; fi
-          command -v nvidia-container-cli || true
-          echo ML_LISTENER
-          ss -lnt | awk '$4 ~ /:3003$/ {print $4}'
-          qm status 101
-          TOWER
-          echo HOST_ML_PROBE
-          curl -fsS --max-time 4 http://192.168.0.201:3003/ping || true
-          echo
-          echo NATIVE_API
+          W="$HOME/.local/state/ssd4-recovery"
           curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/ping
           echo
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@TowerPC.Tailor 'sudo -n bash -s' <<'TOWER'
+          set -Eeuo pipefail
+          test "$(qm status 101)" = 'status: stopped'
+          P=/home/joshan/.local/state/ssd4-recovery/new-nfs
+          test "$(findmnt -n -o SOURCE "$P")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
+          D="$P/.native-migration-2164/restore-helper"
+          test ! -e "$D/derivative-output"
+          install -d -m 0700 -o 999 -g 999 "$D/derivative-output"
+          echo ENGINEERING_VM
+          qm status 102
+          qm config 102 | grep -E '^(hostpci[0-9]+|name):' || true
+          TOWER
+          ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'python3 -' <<'PY'
+          import json,subprocess
+          def mid(*a): return json.loads(subprocess.check_output(["midclt","call",*a],stderr=subprocess.PIPE))
+          c=mid("app.config","immich")
+          assert c["postgres"]["data"]["host_path_config"]["path"]=="/mnt/MediaPool4TB/ImmichNativePG2164"
+          assert c["immich"]["additional_envs"]==[]
+          assert not any(x["name"]=="immich-derivative-audit-2164" for x in mid("app.query"))
+          root="/mnt/MediaPool4TB/Immich/.native-migration-2164/restore-helper"
+          script=r'''
+          set -Eeuo pipefail
+          umask 077
+          exec > /result/detail.log 2>&1
+          echo STARTING > /result/status
+          trap 'echo FAILED > /result/status; sleep 900' ERR
+          export PGHOST=pgvecto PGPORT=5432 PGCONNECT_TIMEOUT=5 PGOPTIONS="-c default_transaction_read_only=on"
+          for u in postgres immich; do
+            export PGUSER="$u"
+            if psql -X -At -d immich -c 'SELECT current_database()' 2>/dev/null | grep -Fx immich >/dev/null; then break; fi
+          done
+          test "$(psql -X -At -d immich -c 'SHOW transaction_read_only')" = on
+          psql -X -v ON_ERROR_STOP=1 -At -d immich -c "SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='asset_file' ORDER BY ordinal_position;" > /result/schema
+          psql -X -v ON_ERROR_STOP=1 -At -d immich -c 'SELECT type,count(*) FROM asset WHERE "deletedAt" IS NULL GROUP BY type;' > /result/asset-types
+          psql -X -v ON_ERROR_STOP=1 -At -0 -d immich -c 'SELECT af.type::text||chr(9)||af.path FROM asset_file af JOIN asset a ON a.id=af."assetId" WHERE a."deletedAt" IS NULL;' > /tmp/derivative-paths
+          declare -A total present missing other
+          while IFS= read -r -d '' record; do
+            t="${record%%$'\t'*}"; p="${record#*$'\t'}"
+            [[ "$t" =~ ^[a-zA-Z_]+$ ]] || continue
+            total[$t]=$((${total[$t]:-0}+1))
+            case "$p" in
+              /data/*) ;;
+              thumbs/*|encoded-video/*|profile/*|upload/*|library/*) p="/data/$p";;
+              *) other[$t]=$((${other[$t]:-0}+1)); continue;;
+            esac
+            if [ -f "$p" ] && [ -r "$p" ] && [ -s "$p" ]; then present[$t]=$((${present[$t]:-0}+1)); else missing[$t]=$((${missing[$t]:-0}+1)); fi
+          done < /tmp/derivative-paths
+          rm /tmp/derivative-paths
+          for t in "${!total[@]}"; do printf '%s total=%s present=%s missing=%s other=%s\n' "$t" "${total[$t]}" "${present[$t]:-0}" "${missing[$t]:-0}" "${other[$t]:-0}"; done > /result/derivatives
+          for p in /data /data/thumbs /data/encoded-video /data/upload /data/library; do stat -c '%n %a %u:%g' "$p" || true; done > /result/directory-modes
+          df -h /data > /result/capacity
+          echo AUDIT_COMPLETE > /result/status
+          sleep 900
+          '''
+          spec={"services":{"audit":{"image":"ghcr.io/immich-app/postgres:18-vectorchord1.5.0@sha256:144a8b17a1ad69b10086b64d5a5a76d360faf40d371f1d9818089329dfa9a122","pull_policy":"never","user":"999:568","entrypoint":["/bin/bash","-c"],"command":[script.replace("$","$$")],"environment":{"PGPASSWORD":c["postgres"]["password"]},"networks":["immich"],"cap_drop":["ALL"],"security_opt":["no-new-privileges:true"],"mem_limit":"512m","cpus":1,"restart":"no","volumes":[root+"/derivative-output:/result:rw","/mnt/MediaPool4TB/ImmichNativeStage2164/library:/data:ro","/mnt/MediaPool4TB/ImmichNativeStage2164/Shared:/import-synology:ro"]}},"networks":{"immich":{"external":True,"name":"ix-internal-immich-immich-net"}}}
+          p=subprocess.run(["midclt","call","app.create",json.dumps({"app_name":"immich-derivative-audit-2164","custom_app":True,"custom_compose_config":spec})],capture_output=True,text=True)
+          if p.returncode: print("AUDIT_HELPER_CREATE_FAILED"); raise SystemExit(1)
+          print("AUDIT_JOB",p.stdout.strip())
+          PY
