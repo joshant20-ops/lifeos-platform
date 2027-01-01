@@ -1,4 +1,4 @@
-name: Confirmed TrueNAS management and live storage status (#2164)
+name: Immich restore path preflight (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -10,33 +10,34 @@ concurrency:
 jobs:
   inspect:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 2
+    timeout-minutes: 3
     steps:
-      - name: Pin verified TrueNAS host key and test existing authorized SSH access
+      - name: Identify Immich network and read-only offline inspection capabilities
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
-          umask 077
-          W="$HOME/.local/state/ssd4-recovery"
-          H=192.168.0.205
-          test -s "$W/truenas-hostkey-unverified"
-          expected='SHA256:DTPgZ6RMxRJg7KWwdM9iJXoIrjImjWJ9bpnFwkXreUw'
-          test "$(ssh-keygen -lf "$W/truenas-hostkey-unverified" | awk '{print $2}')" = "$expected"
-          ping -c 1 -W 2 "$H" >/dev/null
-          ip neigh show "$H" | grep -iF 'bc:24:11:ef:3b:09'
-          cp "$W/truenas-hostkey-unverified" "$W/truenas-known-hosts"
-          echo VERIFIED_HOST_KEY_PINNED
-          if ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 "truenas_admin@$H" 'hostname -s; id -un; sudo -n zpool status MediaPool4TB; sudo -n zfs list -r MediaPool4TB'; then
-            echo EXISTING_AUTHENTICATED_ACCESS
-          else
-            echo EXISTING_SSH_ACCESS_UNAVAILABLE
-            # Create a dedicated task key locally only; no account or permissions changed.
-            KEY="$W/truenas-immich-recovery"
-            if ! test -f "$KEY"; then
-              ssh-keygen -q -t ed25519 -N '' -C 'pi5-immich-recovery' -f "$KEY"
-            fi
-            test -s "$KEY.pub"
-            echo DEDICATED_PUBLIC_KEY_FOR_OPERATOR_AUTHORIZATION
-            cat "$KEY.pub"
-          fi
+          echo IMMICH_ADDRESS
+          getent ahostsv4 immich immich.lan immich.tailor || true
+          ip neigh show | grep -iF 'bc:24:11:bc:3d:f3' || true
+          echo TRUENAS_WEB
+          curl --noproxy '*' -sS --max-time 5 -o /dev/null -w 'HTTP=%{http_code}\n' http://192.168.0.205/
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          test "$(hostname -s)" = TowerPC
+          test "$(sudo -n /usr/sbin/qm status 101)" = 'status: stopped'
+          test "$(sudo -n /usr/sbin/qm status 100)" = 'status: running'
+          echo IMMICH_OFFLINE_INSPECTION_TOOLS
+          for a in guestfish virt-cat virt-filesystems qemu-nbd qemu-img; do command -v "$a" || true; done
+          echo IMMICH_CONFIG_STILL_UNCHANGED
+          C="$HOME/.local/state/ssd4-recovery/pre-ssd3-truenas-20270101"
+          sudo -n /usr/sbin/qm config 101 | cmp - "$C/vm-101.conf"
+          echo VERIFIED_BACKUP_IMAGE
+          B=/mnt/immich-backup/Immich-VM-Recovery-20261229-053852
+          test "$(findmnt -n -o SOURCE -M /mnt/immich-backup)" = "$(readlink -f /dev/disk/by-id/ata-WDC_WD1005FBYZ-01YCBB2_WD-WMC6M0H9UJ18-part1)"
+          grep -F '101/vm-101-disk-1.qcow2: OK' "$C/backup-verification.log"
+          echo NBD_DEVICE_STATE
+          lsblk -o NAME,RO,SIZE,TYPE,MOUNTPOINTS | grep -E '^nbd|^NAME' || true
+          echo CURRENT_BACKUP_CAPACITY
+          df -h /mnt/immich-backup
+          REMOTE
