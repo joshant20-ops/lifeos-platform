@@ -12,23 +12,25 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Verify checksum phase detection against running process
+      - name: Read live recovery status
         shell: bash
         run: |
-          set -Eeuo pipefail
-          W="$HOME/.local/state/ssd4-recovery"
+          set -eu
           test "$(hostname -s)" = Docker
-          python3 - "$W/immich-transfer-status.py" <<'PY'
-          import pathlib,sys
-          p=pathlib.Path(sys.argv[1]);s=p.read_text()
-          lines=s.splitlines()
-          targets=[i for i,l in enumerate(lines) if "_args=(_proc/'cmdline').read_bytes().split(" in l]
-          assert len(targets)==1
-          i=targets[0];indent=lines[i][:len(lines[i])-len(lines[i].lstrip())]
-          lines[i]=indent+"_args=(_proc/'cmdline').read_bytes().split(bytes([0]))"
-          s='\n'.join(lines)+'\n'
-          s=s.replace("any(b'/mnt/synology/Joshan/Photos' in arg for arg in _args)","any(b'/Joshan/Photos' in arg for arg in _args)")
-          compile(s,str(p),'exec')
-          t=p.with_suffix('.tmp');t.write_text(s);t.chmod(0o700);t.replace(p)
-          PY
-          python3 "$W/immich-transfer-status.py"
+          W="$HOME/.local/state/ssd4-recovery"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          date -Is
+          python3 "$W/immich-transfer-status.py" || true
+          systemctl --user show immich-fast-route-coordinator immich-synology-media-v3 immich-synology-homes-v4 immich-synology-shared-queue -p Id -p SubState -p Result
+          tail -5 "$W/fast-route-coordinator.log" || true
+          sudo -n tail -10 /mnt/synology/Joshan/.immich-recovery-2164/nas-match-progress.txt || true
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
+          B=/var/lib/immich-recovery/ssd4-backup-index
+          systemctl show immich-ssd4-shared-copy immich-ssd4-shared-copy-guard immich-ssd4-local-stage immich-ssd4-materialize -p Id -p SubState -p Result
+          for f in shared-copy-progress.txt local-stage-progress.txt materialize-progress.txt; do
+              if test -f "$B/$f"; then echo "=== $f ==="; cat "$B/$f"; stat -c 'Updated: %y' "$B/$f"; fi
+          done
+          findmnt -n -o SOURCE,OPTIONS -M /mnt/ssd4-backup-ro || true
+          df -h /home/joshan/.local/state/ssd4-recovery/new-nfs
+          qm guest exec 101 --timeout 15 -- /bin/bash -c 'systemctl show immich-shared-photo-copy -p SubState -p Result; systemctl is-active docker.service || true' || true
+          REMOTE
