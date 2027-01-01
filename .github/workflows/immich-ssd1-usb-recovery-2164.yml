@@ -12,7 +12,7 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 6
     steps:
-      - name: Diagnose failed isolated native installation without touching old VM
+      - name: Inspect registry and cached image availability without credentials or more pulls
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -21,33 +21,26 @@ jobs:
           ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'bash -s' <<'NAS'
           set -Eeuo pipefail
           python3 - <<'PY'
-          import json,subprocess,re,os
+          import subprocess,json,yaml
           def mid(*a):return json.loads(subprocess.check_output(['midclt','call',*a]))
-          j=mid('core.get_jobs','[["id","=",1496]]')[0]
-          secrets=[]
-          def scan(o):
-              if isinstance(o,dict):
-                  for k,v in o.items():
-                      if 'password' in k.lower() and isinstance(v,str):secrets.append(v)
-                      else:scan(v)
-              elif isinstance(o,list):
-                  for i in o:scan(i)
-          scan(j.get('arguments',[]))
-          def redact(s):
-              s=str(s)
-              for p in secrets:
-                  if p:s=s.replace(p,'[redacted]')
-              return re.sub(r'(?i)(password\s*[=:]\s*)([^\s,]+)',r'\1[redacted]',s)
-          print('JOB_STATE',j['state'])
-          print('ERROR',redact(j.get('error'))[:3000])
-          print('APP INVENTORY',[(x.get('name'),x.get('state')) for x in mid('app.query')])
-          p='/var/log/app_lifecycle.log'
-          if os.access(p,os.R_OK):
-              with open(p,errors='replace') as f:
-                  f.seek(0,2);f.seek(max(0,f.tell()-45000));s=f.read()
-              lines=[l for l in s.splitlines() if any(w in l.lower() for w in ('immich','error','failed','unhealthy','permission denied','no space','cannot','invalid'))]
-              print('LIFECYCLE',redact('\n'.join(lines[-25:]))[-10000:])
-          else:print('LIFECYCLE_LOG_NOT_READABLE')
-          print('RAM',next(l.strip() for l in open('/proc/meminfo') if l.startswith('MemAvailable:')))
+          m=mid('core.get_methods')
+          print('REGISTRY_AND_IMAGE_METHODS',[k for k in m if k.startswith(('app.registry.','app.image.'))])
+          if 'app.registry.query' in m:
+              print('CONFIGURED_REGISTRIES',[(x.get('name'),x.get('uri') or x.get('registry')) for x in mid('app.registry.query')])
+          if 'app.image.query' in m:
+              print('CACHED_IMAGES',[{'repo_tags':x.get('repo_tags'),'repo_digests':x.get('repo_digests'),'size':x.get('size')} for x in mid('app.image.query')][:30])
+          v=yaml.safe_load(open('/var/run/middleware/ix-apps/catalogs/trains/community/immich/1.16.0/ix_values.yaml'))
+          print('CATALOG_IMAGES',{k:(x.get('repository'),x.get('tag')) for k,x in v.get('images',{}).items() if isinstance(x,dict)})
+          print('APP_STATE',[(x.get('name'),x.get('state')) for x in mid('app.query')])
           PY
           NAS
+          echo ==== OLD VM AND BACKUP STATE ====
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
+          set -eu
+          test "$(hostname -s)" = TowerPC
+          qm status 101
+          qm status 100
+          P=$(findmnt -rn -t nfs,nfs4 -o SOURCE,TARGET | awk '$1=="192.168.0.205:/mnt/MediaPool4TB/Immich" || $1=="truenas.lan:/mnt/MediaPool4TB/Immich" {print $2; exit}')
+          test -n "$P"; mountpoint -q "$P"
+          printf '%s  %s\n' 82f9756c9c82a35903a48820ef21612270d9332060c9f5700dc7674a27bf6008 "$P/.native-migration-2164/20270101T215635Z/immich-v2.3.1.dump" | sha256sum -c -
+          REMOTE
