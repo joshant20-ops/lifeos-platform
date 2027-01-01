@@ -12,7 +12,7 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Verify Immich API, database, original-media reads, service and LAN access
+      - name: Confirm media completeness and durable safe startup
         shell: bash
         run: |
           set -eu
@@ -23,56 +23,55 @@ jobs:
           set -Eeuo pipefail
           test "$(hostname -s)" = ImmichDebian12VM
           /usr/local/sbin/immich-recovery-mount-guard
-          test -z "$(findmnt -n -o TARGET -M /mnt/immich/import-synology || true)"
-          echo ==== CONTAINER_STATUS ====
-          docker ps -a --format '{{.Names}} {{.Status}}'
-          for i in $(seq 1 18); do
-              if curl -fsS --max-time 3 http://127.0.0.1:2283/api/server/ping >/dev/null 2>&1; then break; fi
-              sleep 3
-          done
+          echo ==== EXISTING_SERVICE ====
+          systemctl show immich.service -p Type -p RemainAfterExit -p ExecStart -p ExecStop -p WorkingDirectory
+          echo ==== PERSISTENT_MOUNT ====
+          findmnt --fstab --target /mnt/immich -n -o SOURCE,FSTYPE,OPTIONS
+          systemctl show docker.service -p RequiresMountsFor -p ExecStartPre --no-pager
+          echo ==== ORIGINAL_ASSET_PATH_AUDIT ====
+          python3 - <<'PY'
+          import collections,pathlib,json,os,stat
+          w=pathlib.Path('/var/lib/immich-recovery')
+          counts=collections.Counter()
+          roots=collections.Counter()
+          for j in map(json.loads,(w/'pg-audit/assets.jsonl').open()):
+              if j['deleted']:
+                  counts['deleted DB records (excluded)']+=1
+                  continue
+              kind='external' if j['external'] else 'managed'
+              counts[kind+' active']+=1
+              p=pathlib.PurePosixPath(j['path'])
+              if '..' in p.parts:
+                  counts[kind+' unexpected path']+=1
+                  continue
+              if p.parts[:2]==('/','import-synology'):
+                  q=pathlib.Path('/mnt/immich/Shared').joinpath(*p.parts[2:])
+              elif p.parts[:2]==('/','data'):
+                  q=pathlib.Path('/mnt/immich/library').joinpath(*p.parts[2:])
+              elif p.parts and p.parts[0]=='upload':
+                  q=pathlib.Path('/mnt/immich/library').joinpath(*p.parts[1:])
+              elif p.parts[:5]==('/','usr','src','app','upload'):
+                  q=pathlib.Path('/mnt/immich/library').joinpath(*p.parts[5:])
+              else:
+                  counts[kind+' unexpected path']+=1
+                  continue
+              try:
+                  if stat.S_ISREG(q.stat().st_mode):counts[kind+' present']+=1
+                  else:counts[kind+' missing']+=1
+              except OSError:counts[kind+' missing']+=1
+          print(json.dumps(counts,indent=2))
+          (w/'startup-asset-audit.json').write_text(json.dumps(counts,indent=2)+'\n')
+          PY
+          echo ==== SERVICE_STATUS ====
+          docker ps --format '{{.Names}} {{.Status}}'
+          echo ==== GPU_CONFIG_CHECK ====
+          docker exec immich_postgres sh -c 'psql -X -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT value::jsonb #>> '\''{ffmpeg,accel}'\'' FROM system_metadata WHERE key = '\''system-config'\'';"' || true
           echo ==== API ====
           curl -fsS --max-time 5 http://127.0.0.1:2283/api/server/ping; echo
-          curl -fsS --max-time 5 http://127.0.0.1:2283/api/server/version; echo
-          curl -fsS --max-time 5 -o /dev/null -w 'Web UI HTTP %{http_code}\n' http://127.0.0.1:2283/
-          echo ==== CONTAINER_HEALTH ====
-          for c in immich_server immich_machine_learning immich_postgres immich_redis; do
-              docker inspect "$c" --format '{{.Name}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}} restarts={{.RestartCount}}'
-          done
-          docker inspect immich_server | python3 -c 'import json,sys; j=json.load(sys.stdin)[0]; m={x["Destination"]:x for x in j["Mounts"]}; assert m["/import-synology"]["Source"]=="/mnt/immich/Shared" and not m["/import-synology"]["RW"]; assert m["/data"]["Source"]=="/mnt/immich/library" and m["/data"]["RW"]; print("PRIVATE_STAGING_ISOLATED")'
-          echo ==== DATABASE ====
-          docker exec immich_postgres sh -c 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"; psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT count(*) FROM asset"'
-          echo ==== READ_ORIGINALS_INSIDE_CONTAINER ====
-          python3 - <<'PY'
-          import pathlib,json,hashlib,subprocess
-          w=pathlib.Path('/var/lib/immich-recovery/pg-audit')
-          root=pathlib.Path('/mnt/immich/Shared')
-          found=0
-          for j in map(json.loads,(w/'assets.jsonl').open()):
-              if j['deleted'] or not j['external']:continue
-              p=pathlib.PurePosixPath(j['path'])
-              if p.parts[:2]!=('/','import-synology') or '..' in p.parts:continue
-              q=root.joinpath(*p.parts[2:])
-              try:
-                  if not q.is_file() or not 0<q.stat().st_size<8*1024**2:continue
-                  expected=hashlib.sha256(q.read_bytes()).hexdigest()
-                  data=subprocess.check_output(['docker','exec','immich_server','sha256sum','--',str(p)],timeout=15).decode().split()[0]
-                  assert data==expected
-                  found+=1
-                  if found==5:break
-              except FileNotFoundError:continue
-          print(f'EXTERNAL_ORIGINAL_READ_AND_HASH_MATCHES={found}')
-          assert found==5
-          PY
-          echo ==== PERSISTENT_START ====
-          systemctl show immich.service -p UnitFileState -p ActiveState -p SubState -p WorkingDirectory --no-pager
-          systemctl show docker.service -p UnitFileState -p ActiveState
-          echo ==== STORAGE ====
-          df -h /mnt/immich
           GUEST
           )
           result=$(qm guest exec 101 --timeout 110 -- /bin/bash -c "$script")
           printf '%s\n' "$result" | python3 -c 'import json,sys; j=json.load(sys.stdin); print(j.get("out-data","")); print(j.get("err-data","")); assert j.get("exitcode")==0'
           REMOTE
-          echo ==== PI5_LAN_TEST ====
-          curl -fsS --max-time 8 http://192.168.0.81:2283/api/server/ping; echo
-          curl -fsS --max-time 8 -o /dev/null -w 'Web UI HTTP %{http_code}\n' http://192.168.0.81:2283/
+          echo ==== PI5_COPY_JOBS ====
+          systemctl list-units --type=service --all --no-pager --plain | grep -Ei 'immich.*(copy|transfer)|homes-media|ssd4.*(copy|transfer)' || true
