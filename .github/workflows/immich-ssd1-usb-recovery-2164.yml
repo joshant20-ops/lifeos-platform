@@ -12,145 +12,40 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Start separately verified SSD4 shared archive copy
+      - name: Verify shared copy progress and extend user monitor
         shell: bash
         run: |
           set -Eeuo pipefail
+          W="$HOME/.local/state/ssd4-recovery"
           test "$(hostname -s)" = Docker
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
-          set -Eeuo pipefail
-          umask 077
-          B=/var/lib/immich-recovery/ssd4-backup-index
-          test "$(systemctl show immich-ssd4-shared-copy -p MainPID --value)" = 0
-          cat > "$B/shared-copy.py" <<'PY'
-          import os,sys,hashlib,sqlite3,time,stat,tempfile,subprocess,pathlib
-          B=pathlib.Path('/var/lib/immich-recovery/ssd4-backup-index')
-          SRC=pathlib.Path('/mnt/ssd4-backup-ro')
-          N=pathlib.Path('/home/joshan/.local/state/ssd4-recovery/new-nfs')
-          DST=N/'Shared'
-          PREFIX=b'Tailor_1/photo/'
-          DEV='/dev/disk/by-id/ata-P3-2TB_9P50427000681'
-          def output(*a):
-              return subprocess.check_output(a,text=True).strip()
-          def guard():
-              assert output('hostname','-s')=='TowerPC'
-              assert output('blockdev','--getro',DEV)=='1'
-              assert output('blockdev','--getro',DEV+'-part1')=='1'
-              assert output('findmnt','-n','-o','SOURCE','-M',str(SRC))==os.path.realpath(DEV+'-part1')
-              assert 'ro' in output('findmnt','-n','-o','OPTIONS','-M',str(SRC)).split(',')
-              assert output('findmnt','-n','-o','SOURCE','-M',str(N))=='192.168.0.205:/mnt/MediaPool4TB/Immich'
-          def regular(p):
-              a=p.lstat()
-              if not stat.S_ISREG(a.st_mode): raise ValueError('Not a regular file')
-              return a
-          def digest(p):
-              a=regular(p)
-              with open(p,'rb',buffering=0) as f:
-                  h=hashlib.file_digest(f,'sha256').digest()
-              z=regular(p)
-              if (a.st_size,a.st_ino,a.st_mtime_ns,a.st_ctime_ns)!=(z.st_size,z.st_ino,z.st_mtime_ns,z.st_ctime_ns):
-                  raise ValueError('Changed during verification')
-              return h,z
-          def safe(root,rel):
-              parts=rel.split(b'/')
-              if not parts or any(x in (b'',b'.',b'..') for x in parts): raise ValueError('Invalid path')
-              p=root.joinpath(*[os.fsdecode(x) for x in parts])
-              if p.resolve()!=p: raise ValueError('Symlink path')
-              return p
-          def publish(src,dst,size,expected,mtime):
-              if dst.exists() or dst.is_symlink():
-                  h,z=digest(dst)
-                  if h!=expected or z.st_size!=size: raise ValueError('Existing destination conflict')
-                  return z
-              a=regular(src)
-              if a.st_size!=size or a.st_mtime_ns!=mtime: raise ValueError('Source metadata changed')
-              dst.parent.mkdir(mode=0o750,parents=True,exist_ok=True)
-              if dst.parent.resolve()!=dst.parent: raise ValueError('Destination parent symlink')
-              fd,tmpname=tempfile.mkstemp(prefix='.ssd4-shared-part-',dir=dst.parent)
-              tmp=pathlib.Path(tmpname)
-              try:
-                  h=hashlib.sha256()
-                  with os.fdopen(fd,'wb') as out,open(src,'rb') as inp:
-                      while True:
-                          b=inp.read(4*1024*1024)
-                          if not b: break
-                          out.write(b);h.update(b)
-                      out.flush();os.fsync(out.fileno())
-                  z=regular(src)
-                  if (z.st_size,z.st_mtime_ns,z.st_ino,z.st_ctime_ns)!=(a.st_size,a.st_mtime_ns,a.st_ino,a.st_ctime_ns):
-                      raise ValueError('Source changed')
-                  if h.digest()!=expected: raise ValueError('Source checksum mismatch')
-                  os.chmod(tmp,0o640)
-                  os.utime(tmp,ns=(a.st_atime_ns,a.st_mtime_ns))
-                  h,z=digest(tmp)
-                  if h!=expected or z.st_size!=size: raise ValueError('Destination checksum mismatch')
-                  os.link(tmp,dst,follow_symlinks=False)
-                  return regular(dst)
-              finally:
-                  tmp.unlink(missing_ok=True)
-          if len(sys.argv)==2 and sys.argv[1]=='--fixture':
-              with tempfile.TemporaryDirectory() as d:
-                  p=pathlib.Path(d);a=p/'source';a.write_bytes(b'abc')
-                  b=p/'out'/'file';h=hashlib.sha256(b'abc').digest()
-                  publish(a,b,3,h,a.stat().st_mtime_ns)
-                  assert b.read_bytes()==b'abc'
-                  publish(a,b,3,h,a.stat().st_mtime_ns)
-                  b.write_bytes(b'bad')
-                  try: publish(a,b,3,h,a.stat().st_mtime_ns)
-                  except ValueError: pass
-                  else: raise AssertionError('conflict overwritten')
-                  assert b.read_bytes()==b'bad'
-                  print('SHARED_COPY_FIXTURE_PASSED')
-              sys.exit(0)
-          guard()
-          os.umask(0o027)
-          idx=sqlite3.connect(f'file:{B}/backup-sha256.sqlite?mode=ro',uri=True)
-          meta=dict(idx.execute('select * from meta'))
-          assert meta['identity']=='1623b3a5-ce5c-4540-ae44-a7b7f66ad754:9P50427000681:media-clean-v1'
-          assert int(meta['hash_complete'])>0
-          rows=[(os.fsencode(p)[len(PREFIX):],n,m,h) for p,n,m,h,s in idx.execute('select path,size,mtime_ns,sha256,status from files') if os.fsencode(p).startswith(PREFIX) and s=='OK']
-          assert rows and all(isinstance(h,bytes) and len(h)==32 for _,_,_,h in rows)
-          assert not DST.is_symlink()
-          DST.mkdir(mode=0o750,exist_ok=True)
-          assert DST.resolve()==DST
-          db=sqlite3.connect(B/'shared-copy.sqlite')
-          db.execute('create table if not exists verified (path blob primary key,size integer,sha256 blob,ino integer,mtime integer,ctime integer)')
-          db.commit()
-          total=sum(n for _,n,_,_ in rows)
-          done=0;count=0;errors=0;fresh=0;start=time.monotonic();last=0
-          def progress(state):
-              p=100*done/max(total,1);speed=fresh/max(time.monotonic()-start,0.1);eta=(total-done)/speed/60 if speed else 0
-              t=B/'shared-copy-progress.tmp'
-              t.write_text(f'State: {state}\n[{"#"*int(p*0.4):<40}] {p:.2f}%\nVerified files: {count:,}/{len(rows):,}\nVerified data: {done/2**30:.2f}/{total/2**30:.2f} GiB\nEffective speed: {speed/2**20:.2f} MiB/s\nETA: {eta:.1f} min (approx.)\nErrors: {errors}\nSource SSD4 read-only; no deletions\n')
-              os.replace(t,B/'shared-copy-progress.txt')
-          progress('COPY + SHA256 READBACK')
-          for rel,n,mtime,h in rows:
-              try:
-                  if time.monotonic()-last>10:
-                      guard()
-                  src=safe(SRC,b'Tailor_1/photo/'+rel);dst=safe(DST,rel)
-                  prev=db.execute('select size,sha256,ino,mtime,ctime from verified where path=?',(rel,)).fetchone()
-                  z=regular(dst) if dst.exists() else None
-                  if not (prev and z and prev==(n,h,z.st_ino,z.st_mtime_ns,z.st_ctime_ns) and z.st_size==n):
-                      z=publish(src,dst,n,h,mtime)
-                      db.execute('insert or replace into verified values (?,?,?,?,?,?)',(rel,n,h,z.st_ino,z.st_mtime_ns,z.st_ctime_ns))
-                      fresh+=n
-                  done+=n;count+=1
-              except (OSError,ValueError) as e:
-                  errors+=1
-                  with open(B/'shared-copy-errors.log','a') as f: f.write(f'{rel.hex()} {type(e).__name__} {str(e)[:240]}\n')
-                  if errors>=10:
-                      db.commit();progress('STOPPED AFTER ERRORS');raise
-              if time.monotonic()-last>5:
-                  db.commit();progress('COPY + SHA256 READBACK');last=time.monotonic()
-          db.commit()
-          progress('COMPLETE' if errors==0 else 'COMPLETED WITH ERRORS')
-          if errors: sys.exit(1)
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          python3 - "$W/immich-transfer-status.py" <<'PY'
+          import pathlib,sys
+          p=pathlib.Path(sys.argv[1]);s=p.read_text()
+          tag="# SSD4_SHARED_STATUS_2164"
+          if tag not in s:
+              s+= """
+          # SSD4_SHARED_STATUS_2164
+          import subprocess as _shared_subprocess
+          print("\\n===== SSD4 SHARED MEDIA COPY =====",flush=True)
+          try:
+              _shared_subprocess.run(["ssh","-T","-o","BatchMode=yes","-o","StrictHostKeyChecking=yes","-o","ConnectTimeout=5","joshan@TowerPC.Tailor","sudo -n systemctl show immich-ssd4-shared-copy -p SubState -p Result; sudo -n cat /var/lib/immich-recovery/ssd4-backup-index/shared-copy-progress.txt"],timeout=12,check=False)
+          except Exception as _shared_err:
+              print("Shared copy status unavailable:",_shared_err)
+          """
+              compile(s,str(p),'exec')
+              t=p.with_suffix('.tmp')
+              t.write_text(s);t.chmod(0o700);t.replace(p)
           PY
-          python3 -m py_compile "$B/shared-copy.py"
-          python3 "$B/shared-copy.py" --fixture
-          systemd-run --unit=immich-ssd4-shared-copy --property=Nice=10 --property=IOSchedulingClass=best-effort --property=IOSchedulingPriority=6 --property=RemainAfterExit=yes /usr/bin/python3 "$B/shared-copy.py"
-          sleep 3
-          systemctl show immich-ssd4-shared-copy -p SubState -p Result
+          python3 "$W/immich-transfer-status.py"
+          echo "=== Fast route coordinator ==="
+          sed -n '1,100p' "$W/fast-route-coordinator.sh"
+          echo "=== stage ==="
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
+          set -eu
+          B=/var/lib/immich-recovery/ssd4-backup-index
+          systemctl show immich-ssd4-shared-copy immich-ssd4-local-stage -p Id -p SubState -p Result
           cat "$B/shared-copy-progress.txt"
+          cat "$B/local-stage-progress.txt"
+          if test -s "$B/shared-copy-errors.log"; then echo SHARED_ERRORS_PRESENT; fi
           REMOTE
