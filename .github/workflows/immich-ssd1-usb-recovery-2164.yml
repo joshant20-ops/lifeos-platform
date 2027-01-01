@@ -1,4 +1,4 @@
-name: Stage verified first-batch NAS dry run (#2164)
+name: Diagnose NAS retirement guard rejection (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,104 +8,47 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  prepare:
+  diagnose:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 4
+    timeout-minutes: 2
     steps:
-      - name: Stage private verified batch and a read-only NAS rehash script
+      - name: Instrument only the existing read-only dry run
         shell: bash
         run: |
           set -Eeuo pipefail
           umask 077
-          W="$HOME/.local/state/ssd4-recovery"
           N=/mnt/synology/Joshan/.immich-recovery-2164
           findmnt -rn -t nfs,nfs4 -o SOURCE,TARGET | grep -Fx "192.168.0.202:/volume1/homes /mnt/synology"
           test -d "$N"
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@TowerPC.Tailor 'sudo -n bash -s' > "$N/retirement-first-batch.json.partial" <<'TOWER'
-          set -Eeuo pipefail
-          P=/home/joshan/.local/state/ssd4-recovery/new-nfs
-          test "$(findmnt -n -o SOURCE "$P")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
-          D="$P/.native-migration-2164/restore-helper/retirement-audit-v1/decode-test"
-          test "$(cat "$D/status")" = COMPLETE
-          python3 - "$D/verified-dry-run.json" <<'PY'
-          import sys,json
-          r=json.load(open(sys.argv[1]))
-          assert len(r)==100
-          # Only NAS metadata and expected hash; no private native asset IDs/paths needed on NAS.
-          print(json.dumps([x['source'] for x in r]))
-          PY
-          TOWER
-          python3 - "$N/retirement-first-batch.json.partial" <<'PY'
-          import json,sys
-          r=json.load(open(sys.argv[1]))
-          assert len(r)==100 and all(x['scope']=='shared-photo' for x in r)
-          PY
-          mv "$N/retirement-first-batch.json.partial" "$N/retirement-first-batch.json"
-          chmod 600 "$N/retirement-first-batch.json"
-          cat > "$N/retirement-first-dry-run.py.partial" <<'PY'
-          import base64, hashlib, json, os, re, stat
-          from pathlib import Path
-          ROOT='/volume1/photo'
-          W=Path('/volume1/homes/Joshan/.immich-recovery-2164')
-          ALLOW=set('jpg jpeg png gif bmp webp tif tiff heic heif avif dng cr2 cr3 nef arw raw raf orf rw2 mp4 mov avi mkv m4v mpg mpeg mts m2ts 3gp webm wmv'.split())
-          EXCLUDE={'documents','document','houses','system reports','@eadir','@tmp','@app'}
-          rows=json.loads((W/'retirement-first-batch.json').read_text())
-          assert len(rows)==100
-          assert os.path.realpath(ROOT)==ROOT and os.path.isdir(ROOT)
-          counts={'verified':0,'skipped':0,'bytes':0}
-          good=[]
-          for r in rows:
-              fd=None; parent=None
-              try:
-                  assert r['scope']=='shared-photo'
-                  rel=base64.b64decode(r['relative_b64'],validate=True).decode('utf-8','strict')
-                  parts=rel.split('/')
-                  assert all(p not in ('','.','..') and not p.startswith('.') and p.lower() not in EXCLUDE for p in parts)
-                  assert parts[-1].rpartition('.')[2].lower() in ALLOW
-                  assert re.fullmatch('[0-9a-f]{64}',r['sha256'])
-                  parent=os.open(ROOT,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
-                  for part in parts[:-1]:
-                      nxt=os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=parent)
-                      os.close(parent);parent=nxt
-                  for name in os.listdir(parent):
-                      st=os.stat(name,dir_fd=parent,follow_symlinks=False)
-                      if stat.S_ISDIR(st.st_mode):continue
-                      assert stat.S_ISREG(st.st_mode) and name.rpartition('.')[2].lower() in ALLOW
-                  fd=os.open(parts[-1],os.O_RDONLY|os.O_NOFOLLOW,dir_fd=parent)
-                  a=os.fstat(fd)
-                  assert stat.S_ISREG(a.st_mode) and a.st_size==r['size']
-                  assert a.st_mtime_ns==r['mtime_ns'] and a.st_ctime_ns==r['ctime_ns']
-                  h=hashlib.sha256()
-                  while True:
-                      block=os.read(fd,4*1024*1024)
-                      if not block:break
-                      h.update(block)
-                  z=os.fstat(fd)
-                  assert (a.st_ino,a.st_size,a.st_mtime_ns,a.st_ctime_ns)==(z.st_ino,z.st_size,z.st_mtime_ns,z.st_ctime_ns)
-                  assert h.hexdigest()==r['sha256']
-                  counts['verified']+=1;counts['bytes']+=a.st_size;good.append(r)
-              except (OSError,AssertionError,ValueError,KeyError,TypeError):
-                  counts['skipped']+=1
-              finally:
-                  if fd is not None:os.close(fd)
-                  if parent is not None:os.close(parent)
-          print(json.dumps(counts))
-          print("READ-ONLY TEST: NO FILES DELETED")
-          PY
-          python3 - "$N/retirement-first-dry-run.py.partial" <<'PY'
-          import sys
-          compile(open(sys.argv[1]).read(),sys.argv[1],'exec')
-          PY
-          mv "$N/retirement-first-dry-run.py.partial" "$N/retirement-first-dry-run.py"
-          chmod 600 "$N/retirement-first-dry-run.py"
-          echo "NAS_DRY_RUN_STAGED"
-          ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'python3 -' <<'PY'
-          import json,subprocess
-          def mid(*a):return json.loads(subprocess.check_output(["midclt","call",*a],stderr=subprocess.PIPE))
-          n="immich-retirement-decode-2164"
-          if any(x["name"]==n for x in mid("app.query")):
-              for m,a in [("app.stop",[n]),("app.delete",[n,json.dumps({"remove_images":False,"remove_ix_volumes":False,"force_remove_ix_volumes":False})])]:
-                  p=subprocess.run(["midclt","call","-job",m,*a],capture_output=True)
-                  print(m,p.returncode);assert p.returncode==0
-          print("NATIVE_STATE",mid("app.get_instance","immich")["state"])
+          python3 - "$N" <<'PY'
+          import sys, pathlib, collections, json
+          p=pathlib.Path(sys.argv[1])
+          original=(p/'retirement-first-dry-run.py').read_text()
+          assert 'os.unlink' not in original and 'os.remove' not in original and 'rmtree' not in original
+          src=original.replace('from pathlib import Path','from pathlib import Path\nimport collections,sys\nreasons=collections.Counter()')
+          changes={
+              "assert r['scope']=='shared-photo'":"assert r['scope']=='shared-photo', 'wrong_scope'",
+              "assert all(p not in ('','.','..') and not p.startswith('.') and p.lower() not in EXCLUDE for p in parts)":"assert all(p not in ('','.','..') and not p.startswith('.') and p.lower() not in EXCLUDE for p in parts), 'excluded_path'",
+              "assert parts[-1].rpartition('.')[2].lower() in ALLOW":"assert parts[-1].rpartition('.')[2].lower() in ALLOW, 'extension'",
+              "assert re.fullmatch('[0-9a-f]{64}',r['sha256'])":"assert re.fullmatch('[0-9a-f]{64}',r['sha256']), 'invalid_digest'",
+              "assert stat.S_ISREG(st.st_mode) and name.rpartition('.')[2].lower() in ALLOW":"assert stat.S_ISREG(st.st_mode) and name.rpartition('.')[2].lower() in ALLOW, 'non_media_sibling'",
+              "assert stat.S_ISREG(a.st_mode) and a.st_size==r['size']":"assert stat.S_ISREG(a.st_mode) and a.st_size==r['size'], 'size_or_type'",
+              "assert a.st_mtime_ns==r['mtime_ns'] and a.st_ctime_ns==r['ctime_ns']":"assert a.st_mtime_ns==r['mtime_ns'] and a.st_ctime_ns==r['ctime_ns'], 'timestamp'",
+              "assert (a.st_ino,a.st_size,a.st_mtime_ns,a.st_ctime_ns)==(z.st_ino,z.st_size,z.st_mtime_ns,z.st_ctime_ns)":"assert (a.st_ino,a.st_size,a.st_mtime_ns,a.st_ctime_ns)==(z.st_ino,z.st_size,z.st_mtime_ns,z.st_ctime_ns), 'changed_while_reading'",
+              "assert h.hexdigest()==r['sha256']":"assert h.hexdigest()==r['sha256'], 'hash_mismatch'",
+              "except (OSError,AssertionError,ValueError,KeyError,TypeError):\n        counts['skipped']+=1":"except (OSError,AssertionError,ValueError,KeyError,TypeError) as e:\n        if isinstance(e,AssertionError): reasons[str(e) or 'assertion']+=1\n        elif isinstance(e,OSError): reasons['os_error_'+str(e.errno)+'_line_'+str(sys.exc_info()[2].tb_lineno)]+=1\n        else: reasons[type(e).__name__+'_line_'+str(sys.exc_info()[2].tb_lineno)]+=1\n        counts['skipped']+=1",
+              "print(json.dumps(counts))":"print(json.dumps(counts))\nprint('REJECTION REASONS:',json.dumps(dict(reasons),sort_keys=True))"
+          }
+          for a,b in changes.items():
+              assert a in src, 'unrecognised script version'
+              src=src.replace(a,b)
+          compile(src,'retirement-first-diagnose.py','exec')
+          out=p/'retirement-first-diagnose.py.partial'
+          out.write_text(src)
+          out.chmod(0o600)
+          out.replace(p/'retirement-first-diagnose.py')
+          rows=json.loads((p/'retirement-first-batch.json').read_text())
+          print('MANIFEST_RECORDS',len(rows))
+          print('METADATA_FIELD_TYPES',json.dumps({k:dict(collections.Counter(type(r[k]).__name__ for r in rows)) for k in ('size','mtime_ns','ctime_ns','sha256')}))
+          print('DIAGNOSTIC_STAGED')
           PY
