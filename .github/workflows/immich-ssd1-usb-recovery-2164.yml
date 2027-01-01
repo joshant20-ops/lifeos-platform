@@ -12,84 +12,33 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Finish live asset audit and restore normal guarded service startup
+      - name: Verify supported password reset and user console access
         shell: bash
         run: |
           set -eu
           test "$(hostname -s)" = Docker
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
           set -eu
+          echo ==== GUEST_EXEC_STDIN_SUPPORT ====
+          qm help guest exec | grep -A7 -B3 -E 'pass-stdin|timeout' || true
           script=$(cat <<'GUEST'
-          set -Eeuo pipefail
+          set -eu
           test "$(hostname -s)" = ImmichDebian12VM
-          /usr/local/sbin/immich-recovery-mount-guard
-          echo ==== FULL_LIVE_ASSET_AUDIT ====
+          echo ==== LOGIN_ACCOUNT ====
           python3 - <<'PY'
-          import json,subprocess,pathlib,stat,collections
-          def query(sql):
-              return subprocess.check_output(['docker','exec','-i','immich_postgres','sh','-c','psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At'],input=sql.encode(),timeout=45).decode().splitlines()
-          cols=set(query("SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='asset';"))
-          def col(*choices):
-              for c in choices:
-                  if c in cols:return '"'+c+'"'
-              raise ValueError('missing expected column: '+str(choices))
-          path=col('originalPath','original_path')
-          deleted=col('deletedAt','deleted_at')
-          lib=col('libraryId','library_id')
-          rows=query(f"SELECT json_build_object('path',{path},'deleted',{deleted} IS NOT NULL,'external',{lib} IS NOT NULL) FROM asset;")
-          counts=collections.Counter()
-          for line in rows:
-              j=json.loads(line)
-              if j['deleted']:
-                  counts['deleted DB records (excluded)']+=1
-                  continue
-              p=pathlib.PurePosixPath(j['path'])
-              if '..' in p.parts:
-                  counts['unexpected path']+=1
-                  continue
-              if p.parts[:2]==('/','import-synology'):
-                  kind='external'
-                  q=pathlib.Path('/mnt/immich/Shared').joinpath(*p.parts[2:])
-              elif p.parts[:2]==('/','data'):
-                  kind='managed'
-                  q=pathlib.Path('/mnt/immich/library').joinpath(*p.parts[2:])
-              elif p.parts and p.parts[0]=='upload':
-                  kind='managed'
-                  q=pathlib.Path('/mnt/immich/library').joinpath(*p.parts[1:])
-              elif p.parts[:5]==('/','usr','src','app','upload'):
-                  kind='managed'
-                  q=pathlib.Path('/mnt/immich/library').joinpath(*p.parts[5:])
-              elif p.parts and p.parts[0] in ('library','thumbs','encoded-video'):
-                  kind='managed'
-                  q=pathlib.Path('/mnt/immich/library').joinpath(*p.parts)
-              else:
-                  counts['unexpected path']+=1
-                  continue
-              counts[kind+' active']+=1
-              try:
-                  if stat.S_ISREG(q.stat().st_mode):counts[kind+' present']+=1
-                  else:counts[kind+' missing']+=1
-              except OSError:counts[kind+' missing']+=1
-          print(json.dumps(counts,indent=2))
-          pathlib.Path('/var/lib/immich-recovery/full-live-asset-audit.json').write_text(json.dumps(counts,indent=2)+'\n')
+          import subprocess,re
+          out=subprocess.check_output(['docker','exec','immich_server','immich-admin','list-users'],text=True,stderr=subprocess.STDOUT)
+          print('User count:',len(re.findall(r'\bisAdmin:\s*(?:true|false)',out)))
+          print('Admin count:',len(re.findall(r'\bisAdmin:\s*true',out)))
+          print('Admin email field available:', bool(re.search(r'\bemail:',out)))
           PY
-          echo ==== NORMAL_STARTUP ====
-          test "$(systemctl show immich.service -p WorkingDirectory --value)" = /opt/immich
-          cat > /etc/systemd/system/immich.service.d/96-immich-recovery-no-pull.conf <<'CONF'
-          [Service]
-          ExecStart=
-          ExecStart=/usr/bin/docker compose up -d --pull never --no-recreate
-          CONF
-          systemctl daemon-reload
-          systemctl start immich.service
-          test "$(systemctl is-active immich.service)" = active
-          systemctl enable immich.service
-          systemctl show immich.service -p ActiveState -p SubState -p UnitFileState
-          docker ps --format '{{.Names}} {{.Status}}'
-          curl -fsS --max-time 5 http://127.0.0.1:2283/api/server/ping; echo
+          echo ==== RESET_COMMAND ====
+          docker exec immich_server immich-admin reset-admin-password --help
+          echo ==== SSH_STATUS ====
+          systemctl is-active ssh || true
+          getent passwd joshan | cut -d: -f1,7 || true
           GUEST
           )
-          result=$(qm guest exec 101 --timeout 110 -- /bin/bash -c "$script")
+          result=$(qm guest exec 101 --timeout 60 -- /bin/bash -c "$script")
           printf '%s\n' "$result" | python3 -c 'import json,sys; j=json.load(sys.stdin); print(j.get("out-data","")); print(j.get("err-data","")); assert j.get("exitcode")==0'
           REMOTE
-          curl -fsS --max-time 8 http://192.168.0.81:2283/api/server/ping; echo
