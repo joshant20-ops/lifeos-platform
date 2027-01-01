@@ -12,79 +12,12 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Queue shared photo copy after home media transfers
+      - name: Inventory photo and video candidates in mixed shares without copying documents
         shell: bash
         run: |
           set -Eeuo pipefail
-          umask 077
           test "$(hostname -s)" = Docker
           W="$HOME/.local/state/ssd4-recovery"
-          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          test "$(loginctl show-user "$(id -un)" -p Linger --value)" = yes
-          test "$(systemctl --user show immich-synology-shared-queue -p MainPID --value)" = 0
-          cat > "$W/shared-photo-queue.sh" <<'QUEUE'
-          #!/bin/bash
-          set -Eeuo pipefail
-          umask 077
-          W="$HOME/.local/state/ssd4-recovery"
-          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          exec >> "$W/shared-photo-queue.log" 2>&1
-          trap 'echo "QUEUE_FAILED_LINE=$LINENO $(date -Is)"' ERR
-          test "$(hostname -s)" = Docker
-          echo "WAITING_FOR_HOME_MEDIA_COPY $(date -Is)"
-          for i in $(seq 1 2880); do
-            busy=0
-            for unit in immich-synology-media-v3 immich-synology-homes-v4; do
-              state=$(systemctl --user show "$unit" -p SubState --value)
-              if [[ "$state" = running || "$state" = start ]]; then busy=1; fi
-            done
-            if test "$busy" = 0; then break; fi
-            sleep 30
-          done
-          test "$busy" = 0
-          echo "HOME_JOBS_STOPPED $(date -Is)"
-          # Verify the held guest has the intended address and read-only Synology share before changing NFS.
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
-          set -Eeuo pipefail
-          test "$(hostname -s)" = TowerPC
-          result=$(qm guest exec 101 --timeout 40 -- /bin/bash -c '
-            set -Eeuo pipefail
-            test ! -e /etc/immich-recovery/allow-start
-            ! systemctl is-active --quiet docker.service
-            ip -4 -o addr show scope global | grep -Eq "inet 192\.168\.0\.81/"
-            test "$(findmnt -n -o SOURCE -M /mnt/synology-photo-ro)" = //192.168.0.202/photo
-            findmnt -n -o OPTIONS -M /mnt/synology-photo-ro | grep -Eq "(^|,)ro(,|$)"
-            test -s /var/lib/immich-recovery/shared-photo-inventory.complete
-            command -v rsync >/dev/null
-            echo GUEST_AND_SOURCE_VERIFIED
-          ')
-          printf '%s\n' "$result"
-          python3 -c 'import json,sys; assert json.load(sys.stdin).get("exitcode")==0' <<< "$result"
-          REMOTE
-          # Restrict NFS to the already approved hosts plus the one held Immich VM; leave old export untouched.
-          python3 - <<'PY'
-          import json, pathlib, shlex, subprocess
-          w=pathlib.Path.home()/".local/state/ssd4-recovery"
-          ssh=["ssh","-T","-i",str(w/"truenas-immich-recovery"),"-o","IdentitiesOnly=yes","-o","BatchMode=yes","-o","StrictHostKeyChecking=yes","-o","HostKeyAlgorithms=ssh-ed25519","-o","UserKnownHostsFile="+str(w/"truenas-known-hosts"),"-o","ConnectTimeout=8","truenas_admin@192.168.0.205"]
-          def call(*args):
-              return json.loads(subprocess.check_output(ssh+[shlex.join(["midclt","call",*args])],text=True))
-          pool=[x for x in call("pool.query") if x["name"]=="MediaPool4TB"]
-          assert len(pool)==1 and pool[0]["status"]=="ONLINE" and pool[0]["healthy"]
-          shares=call("sharing.nfs.query")
-          new=[x for x in shares if x["id"]==2 and x["path"]=="/mnt/MediaPool4TB/Immich"]
-          assert len(new)==1 and new[0]["enabled"] and not new[0]["ro"] and not new[0]["networks"]
-          old={x["id"]:x for x in shares if x["id"]!=2}
-          base={"192.168.0.201","192.168.0.203"}
-          desired=base|{"192.168.0.81"}
-          assert set(new[0]["hosts"]) in (base,desired)
-          if set(new[0]["hosts"])==base:
-              call("sharing.nfs.update","2",json.dumps({"hosts":sorted(desired)}))
-          after=call("sharing.nfs.query")
-          new=[x for x in after if x["id"]==2 and x["path"]=="/mnt/MediaPool4TB/Immich"]
-          assert len(new)==1 and set(new[0]["hosts"])==desired and not new[0]["networks"] and new[0]["enabled"] and not new[0]["ro"]
-          assert {x["id"]:x for x in after if x["id"]!=2}==old
-          print("IMMICH_GUEST_NFS_ACCESS_VERIFIED")
-          PY
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
           set -Eeuo pipefail
           test "$(hostname -s)" = TowerPC
@@ -95,73 +28,61 @@ jobs:
           ! systemctl is-active --quiet docker.service
           W=/var/lib/immich-recovery
           test -s "$W/shared-photo-inventory.complete"
-          mkdir -p /mnt/immich
-          if ! mountpoint -q /mnt/immich; then mount /mnt/immich; fi
-          test "$(findmnt -n -t nfs4 -o SOURCE -M /mnt/immich)" = 'truenas.lan:/mnt/MediaPool4TB/Immich' || test "$(findmnt -n -t nfs4 -o SOURCE -M /mnt/immich)" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
-          findmnt -n -o OPTIONS -M /mnt/immich | grep -Eq '(^|,)addr=192\.168\.0\.205(,|$)'
-          findmnt -n -o OPTIONS -M /mnt/immich | grep -Eq '(^|,)rw(,|$)'
-          cat > "$W/shared-photo-copy.sh" <<'COPY'
+          test -f /root/.smbcredentials_synology
+          cat > "$W/mixed-share-inventory.sh" <<'SCAN'
           #!/bin/bash
           set -Eeuo pipefail
           umask 077
           W=/var/lib/immich-recovery
-          exec >> "$W/shared-photo-copy.log" 2>&1
-          trap 'echo "COPY_FAILED_LINE=$LINENO $(date -Is)"' ERR
-          src=/mnt/synology-photo-ro
-          dst=/mnt/immich/import-synology/shared-photo
-          guard() {
-            test ! -e /etc/immich-recovery/allow-start
-            ! systemctl is-active --quiet docker.service
-            test "$(findmnt -n -o SOURCE -M "$src")" = //192.168.0.202/photo
-            findmnt -n -o OPTIONS -M "$src" | grep -Eq '(^|,)ro(,|$)'
-            test "$(findmnt -n -t nfs4 -o SOURCE -M /mnt/immich)" = 'truenas.lan:/mnt/MediaPool4TB/Immich' || test "$(findmnt -n -t nfs4 -o SOURCE -M /mnt/immich)" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
-            findmnt -n -o OPTIONS -M /mnt/immich | grep -Eq '(^|,)addr=192\.168\.0\.205(,|$)'
-          }
-          guard
-          n=$(cat "$W/shared-photo-inventory.complete")
-          free=$(df -B1 --output=avail /mnt/immich | tail -1)
-          test "$free" -gt "$((n+10737418240))"
-          mkdir -p "$dst"
-          chmod 700 "$dst"
-          python3 - <<'PY'
-          from pathlib import Path
-          ext="avif bmp gif heic heif jp2 j2k jfif jpeg jpg jpe insp jxl mpo png psd raw rw2 svg tif tiff webp 3gp 3gpp avi flv m4v mkv mts m2ts m2t ts mp4 insv mpg mpe mpeg mxf mov webm wmv arw cr2 cr3 dng nef nrw orf pef raf sr2 srf srw x3f 3fr erf kdc dcr mef mos mrw rwl iiq bay ciff crw".split()
-          lines=["- @eaDir/","- @tmp/","- #recycle/","- .*"," + */".strip()]
-          for e in ext:
-              lines.append("+ *."+"".join("["+c.lower()+c.upper()+"]" if c.isalpha() else c for c in e))
-          lines.append("- *")
-          Path("/var/lib/immich-recovery/shared-photo.filter").write_text("\n".join(lines)+"\n")
+          exec >> "$W/mixed-share-inventory.log" 2>&1
+          test ! -e /etc/immich-recovery/allow-start
+          ! systemctl is-active --quiet docker.service
+          for share in Houses 'System Reports' music; do
+            name=$(printf '%s' "$share" | tr ' ' '_')
+            m="/mnt/synology-mixed-ro/$name"
+            mkdir -p "$m"
+            if mountpoint -q "$m"; then echo "UNEXPECTED_MOUNT $share"; continue; fi
+            if ! mount -t cifs "//192.168.0.202/$share" "$m" -o credentials=/root/.smbcredentials_synology,ro,nosuid,nodev,noexec,vers=3.0; then echo "SHARE_UNAVAILABLE $share"; continue; fi
+            if ! findmnt -n -o OPTIONS -M "$m" | grep -Eq '(^|,)ro(,|$)'; then umount "$m"; exit 1; fi
+            python3 - "$m" "$share" <<'PY'
+          import os, stat, sys, pathlib, collections
+          root,share=sys.argv[1:]
+          allowed=set("avif bmp gif heic heif jp2 j2k jfif jpeg jpg jpe insp jxl mpo png psd raw rw2 svg tif tiff webp 3gp 3gpp avi flv m4v mkv mts m2ts m2t ts mp4 insv mpg mpe mpeg mxf mov webm wmv arw cr2 cr3 dng nef nrw orf pef raf sr2 srf srw x3f 3fr erf kdc dcr mef mos mrw rwl iiq bay ciff crw".split())
+          errors=0
+          def err(e):
+              global errors
+              errors+=1
+          counts=collections.Counter()
+          total=0
+          for d,dirs,files in os.walk(root,followlinks=False,onerror=err):
+              dirs[:]=[x for x in dirs if not x.startswith(".") and x not in ("@eaDir","@tmp","#recycle") and not os.path.islink(os.path.join(d,x))]
+              for f in files:
+                  ext=pathlib.Path(f).suffix.lower().lstrip(".")
+                  if f.startswith(".") or ext not in allowed: continue
+                  try:
+                      s=os.stat(os.path.join(d,f),follow_symlinks=False)
+                      if not stat.S_ISREG(s.st_mode): continue
+                      counts[ext]+=1
+                      total+=s.st_size
+                  except OSError:
+                      errors+=1
+          print(f"{share}: {sum(counts.values())} photo/video extension candidates, {total/2**30:.3f} GiB, errors={errors}; extensions={dict(counts)}")
           PY
-          opts=(--no-links --no-devices --no-specials --filter="merge $W/shared-photo.filter")
-          echo "SHARED_PHOTO_COPY_STARTED $(date -Is)"
-          rsync -rtm --ignore-existing --partial-dir=.immich-rsync-partial "${opts[@]}" --no-inc-recursive --info=progress2,stats2 --human-readable "$src/" "$dst/"
-          guard
-          rsync -rcnm "${opts[@]}" --out-format='%i' "$src/" "$dst/" > "$W/shared-photo-verify.txt"
-          test ! -s "$W/shared-photo-verify.txt"
-          echo "SHARED_PHOTO_CHECKSUM_VERIFIED $(date -Is)"
-          COPY
-          chmod 700 "$W/shared-photo-copy.sh"
-          bash -n "$W/shared-photo-copy.sh"
-          test "$(systemctl show immich-shared-photo-copy -p MainPID --value)" = 0
-          systemd-run --unit=immich-shared-photo-copy --property=Nice=15 --property=RemainAfterExit=yes /bin/bash "$W/shared-photo-copy.sh"
-          sleep 2
-          systemctl show immich-shared-photo-copy -p SubState -p Result
+            umount "$m"
+          done
+          echo MIXED_SHARE_INVENTORY_COMPLETE
+          SCAN
+          chmod 700 "$W/mixed-share-inventory.sh"
+          bash -n "$W/mixed-share-inventory.sh"
+          test "$(systemctl show immich-mixed-share-inventory -p MainPID --value)" = 0
+          systemd-run --unit=immich-mixed-share-inventory --property=Nice=19 --property=RemainAfterExit=yes /bin/bash "$W/mixed-share-inventory.sh"
+          sleep 3
+          systemctl show immich-mixed-share-inventory -p SubState -p Result
+          tail -10 "$W/mixed-share-inventory.log"
           GUEST
           )
-          result=$(qm guest exec 101 --timeout 60 -- /bin/bash -c "$script")
+          result=$(qm guest exec 101 --timeout 45 -- /bin/bash -c "$script")
           printf '%s\n' "$result"
           python3 -c 'import json,sys; assert json.load(sys.stdin).get("exitcode")==0' <<< "$result"
           REMOTE
-          echo "SHARED_PHOTO_COPY_LAUNCHED $(date -Is)"
-          QUEUE
-          chmod 700 "$W/shared-photo-queue.sh"
-          bash -n "$W/shared-photo-queue.sh"
-          systemd-run --user --unit=immich-synology-shared-queue --setenv=HOME="$HOME" --property=Nice=19 --property=RemainAfterExit=yes /bin/bash "$W/shared-photo-queue.sh"
-          sleep 2
-          systemctl --user show immich-synology-shared-queue -p SubState -p Result -p MainPID
-          tail -2 "$W/shared-photo-queue.log"
-          echo "===== CURRENT PERSONAL COPY ====="
-          tr '\r' '\n' < "$W/nas-restore-media.log" | tail -3
-          echo "===== SHARED PHOTO INVENTORY ====="
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n qm guest exec 101 --timeout 25 -- /bin/bash -c "systemctl show immich-shared-photo-inventory -p SubState -p Result; cat /var/lib/immich-recovery/shared-photo-inventory.progress"'
           
