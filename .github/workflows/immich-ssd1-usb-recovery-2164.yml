@@ -18,48 +18,20 @@ jobs:
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
           W="$HOME/.local/state/ssd4-recovery"
-          echo ==== PREPARE VM RETIREMENT ROLLBACK ====
+          echo ==== REALLOCATE FREED MEMORY TO TRUENAS ====
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
           set -eu
           test "$(hostname -s)" = TowerPC
-          test "$(qm status 101)" = 'status: running'
-          script=$(cat <<'GUEST'
-          set -Eeuo pipefail
-          test "$(hostname -s)" = ImmichDebian12VM
-          /usr/local/sbin/immich-recovery-mount-guard
-          umask 077
-          W=/var/lib/immich-recovery/native-migration-2164
-          test -f "$W/latest-verified"
-          stamp=$(date -u +%Y%m%dT%H%M%SZ)
-          B="$W/$stamp"
-          install -d -m 700 "$B"
-          trap 'docker start immich_server immich_machine_learning >/dev/null || true' EXIT
-          docker stop -t 35 immich_server immich_machine_learning >/dev/null
-          test "$(docker inspect -f '{{.State.Running}}' immich_server)" = false
-          docker exec immich_postgres sh -c 'pg_dump -Fc --no-owner --no-acl -U "$POSTGRES_USER" -d "$POSTGRES_DB"' > "$B/immich-v2.3.1.dump"
-          test -s "$B/immich-v2.3.1.dump"
-          docker exec -i immich_postgres pg_restore -l < "$B/immich-v2.3.1.dump" > "$B/archive-toc.txt"
-          test "$(grep -c 'TABLE DATA' "$B/archive-toc.txt")" -gt 10
-          docker exec -i immich_postgres pg_restore -f /dev/null < "$B/immich-v2.3.1.dump"
-          docker exec immich_postgres sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT count(*) FROM asset"'
-          T=/mnt/immich/.native-migration-2164
-          test "$(stat -c '%a:%u' "$T")" = 700:0
-          install -d -m 700 "$T/$stamp"
-          cp "$B/immich-v2.3.1.dump" "$T/$stamp/"
-          cmp "$B/immich-v2.3.1.dump" "$T/$stamp/immich-v2.3.1.dump"
-          sha256sum "$B/immich-v2.3.1.dump" "$T/$stamp/immich-v2.3.1.dump"
-          printf '%s\n' "$stamp" > "$W/latest-verified"
-          echo FINAL_BACKUP_VERIFIED
-          trap - EXIT
-          GUEST
-          )
-          result=$(qm guest exec 101 --timeout 145 -- /bin/bash -c "$script")
-          printf '%s\n' "$result" | python3 -c 'import json,sys; j=json.load(sys.stdin); print(j.get("out-data","")); print(j.get("err-data","")); assert j.get("exitcode")==0'
-          qm shutdown 101 --timeout 75
           test "$(qm status 101)" = 'status: stopped'
-          echo VM101_STOPPED_ROLLBACK_PRESERVED
+          test "$(qm status 100)" = 'status: running'
+          test "$(qm config 100 | awk '/^memory:/{print $2}')" = 12384
+          test "$(qm config 100 | awk '/^balloon:/{print $2}')" = 4096
+          test "$(awk '/MemAvailable:/{print $2}' /proc/meminfo)" -gt 10485760
+          qm set 100 --balloon 10240
+          qm config 100 | grep -E '^(balloon|memory|cores):'
           free -h
           REMOTE
+          sleep 20
           echo ==== VERIFY CLONE AND LAUNCH NATIVE APP ====
           ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'bash -s' <<'NAS'
           set -Eeuo pipefail
