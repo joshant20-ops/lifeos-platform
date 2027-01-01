@@ -12,30 +12,39 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Confirm current personal transfer phase for accurate monitor
+      - name: Correct stale copy phase in terminal monitor
         shell: bash
         run: |
           set -Eeuo pipefail
-          W="$HOME/.local/state/ssd4-recovery"
           test "$(hostname -s)" = Docker
-          sudo -n python3 - <<'PY'
-          import pathlib
-          for p in pathlib.Path('/proc').iterdir():
-              if not p.name.isdigit(): continue
+          W="$HOME/.local/state/ssd4-recovery"
+          python3 - "$W/immich-transfer-status.py" <<'PY'
+          import pathlib,sys
+          p=pathlib.Path(sys.argv[1]);s=p.read_text()
+          tag="# LIVE_PERSONAL_CHECKSUM_PHASE_2164"
+          if tag not in s:
+              anchor='# Verified collections count towards completed size even if some files existed beforehand.'
+              assert s.count(anchor)==1
+              code="""# LIVE_PERSONAL_CHECKSUM_PHASE_2164
+          import pathlib as _phase_pathlib
+          _personal_verify=False
+          for _proc in _phase_pathlib.Path('/proc').iterdir():
+              if not _proc.name.isdigit(): continue
               try:
-                  if (p/'comm').read_text().strip()!='rsync': continue
-                  args=(p/'cmdline').read_bytes().split(b'\0')
-                  if not any(b'/mnt/synology/' in x or b'/new-nfs/' in x for x in args): continue
-                  print('RSYNC_PID',p.name,'FLAGS',[x.decode('ascii','replace') for x in args[1:] if x.startswith(b'-') and b'=' not in x and b'/' not in x])
-              except OSError: pass
+                  if (_proc/'comm').read_text().strip()!='rsync': continue
+                  _args=(_proc/'cmdline').read_bytes().split(b'\\\\0')
+                  if b'-rcnm' in _args and any(b'/mnt/synology/Joshan/Photos' in arg for arg in _args):
+                      _personal_verify=True
+                      break
+              except OSError:
+                  continue
+          if _personal_verify and 'Joshan / Photos' in rows and rows['Joshan / Photos']['state']!='Verified':
+              rows['Joshan / Photos']['state']='Checksum verification (copy finished)'
+          """
+              # Python source needs a single literal backslash in the bytes escape.
+              code=code.replace("b'\\\\\\\\0'","b'\\\\0'")
+              s=s.replace(anchor,code+"\n"+anchor)
+              compile(s,str(p),'exec')
+              t=p.with_suffix('.tmp');t.write_text(s);t.chmod(0o700);t.replace(p)
           PY
-          python3 - "$W/nas-restore-media.log" <<'PY'
-          import pathlib,sys,re
-          p=pathlib.Path(sys.argv[1])
-          data=p.read_bytes()
-          for line in data.splitlines():
-              if re.match(rb'^(COPY|VERIFY|CHECKSUM|START|COMPLETE|TRANSFER|DONE|FAILED|VERIFICATION|FINISHED)[A-Z_ ]*(?: |$)',line):
-                  print(line[:180].decode(errors='replace'))
-          PY
-          echo "=== monitor parser ==="
-          grep -nE 'nas-restore-media.log|stage ETA|Current speed|Copying|Verified|progress|ETA' "$W/immich-transfer-status.py" | head -45
+          python3 "$W/immich-transfer-status.py"
