@@ -12,18 +12,19 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Read aggregate completed reuse by scope
+      - name: Inspect home copy queue and target scope status
         shell: bash
         run: |
           set -eu
           test "$(hostname -s)" = Docker
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n python3 -' <<'PY'
-          import pathlib,json,collections
-          p=pathlib.Path('/home/joshan/.local/state/ssd4-recovery/new-nfs/.ssd4-content-stage-2164/materialized.jsonl')
-          a=collections.Counter();n=collections.Counter()
-          for line in p.open():
-              x=json.loads(line)
-              k=x.get('scope','unknown')
-              a[k]+=int(x.get('size',0));n[k]+=1
-          print('MATERIALIZED_BY_SCOPE',[(k,n[k],round(v/1e9,2)) for k,v in a.items()])
-          PY
+          W="$HOME/.local/state/ssd4-recovery"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          date -Is
+          python3 "$W/immich-transfer-status.py"
+          systemctl --user show immich-synology-homes-v4 immich-synology-shared-queue -p Id -p SubState -p Result
+          echo '=== homes copy script ==='
+          sed -n '1,240p' "$W/homes-media-restore.sh"
+          echo '=== helper ==='
+          sed -n '1,220p' "$W/filter-network-list.py"
+          echo '=== aggregate markers ==='
+          grep -aE '^(HOME_MEDIA_|LOCAL_REUSED_|WAITING_)' "$W/homes-media-restore.log" | tail -25
