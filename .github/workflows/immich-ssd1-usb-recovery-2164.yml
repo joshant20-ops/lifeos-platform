@@ -12,33 +12,53 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Check NAS-local matcher and SSD4 direct-copy jobs
+      - name: Make NAS-local match output readable only by the authorised NFS coordinator
         shell: bash
         run: |
           set -Eeuo pipefail
+          umask 077
           test "$(hostname -s)" = Docker
           W="$HOME/.local/state/ssd4-recovery"
-          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          echo "===== TRANSFER ====="
-          python3 "$W/immich-transfer-status.py"
-          echo "===== NAS LOCAL HASH BATCH ====="
-          systemctl --user show immich-nas-hash-batch -p Id -p SubState -p Result
-          tail -5 "$W/nas-local-hash-batch.log"
-          test "$(findmnt -n -t nfs4 -o SOURCE -M /mnt/synology)" = '192.168.0.202:/volume1/homes'
           DEST=/mnt/synology/Joshan/.immich-recovery-2164
+          test "$(findmnt -n -t nfs4 -o SOURCE -M /mnt/synology)" = '192.168.0.202:/volume1/homes'
           test "$(sudo -n cat "$DEST/owner-marker")" = IMMICH-RECOVERY-2164
-          for f in ssd4-digests.tsv nas-match-progress.txt nas-matches.jsonl nas-match.log; do
-            if sudo -n /usr/bin/test -e "$DEST/$f"; then
-              sudo -n /usr/bin/stat -c '%n %s bytes' "$DEST/$f"
-              if [[ "$f" == nas-match-progress.txt || "$f" == nas-match.log ]]; then sudo -n /usr/bin/tail -12 "$DEST/$f"; fi
-            else echo "$f not present yet"; fi
+          python3 - "$W/nas-local-match.py" <<'PY'
+          import pathlib,sys
+          p=pathlib.Path(sys.argv[1]);s=p.read_text()
+          def replace(a,b):
+              global s
+              assert s.count(a)==1,a
+              s=s.replace(a,b)
+          replace('lock=open(work/"nas-local-match.lock","a")','''# Match output ownership to the private coordinator directory marker.
+          # The NAS job runs as root; NFS root may be mapped to that marker's owner.
+          marker=work/"owner-marker"
+          if marker.exists():
+              assert marker.read_text().strip()=="IMMICH-RECOVERY-2164"
+              st=marker.stat()
+              output_uid,output_gid=st.st_uid,st.st_gid
+          else:
+              assert len(sys.argv)==3 and sys.argv[1]=="--fixture"
+              output_uid,output_gid=os.getuid(),os.getgid()
+          def publish_owner(path):
+              os.chmod(path,0o600)
+              st=path.stat()
+              if (st.st_uid,st.st_gid)!=(output_uid,output_gid):
+                  os.chown(path,output_uid,output_gid)
+          lock=open(work/"nas-local-match.lock","a")''')
+          replace('    os.replace(p,work/name)','    publish_owner(p)\n    os.replace(p,work/name)')
+          replace('os.replace(work/"nas-matches.partial",work/"nas-matches.jsonl")','publish_owner(work/"nas-matches.partial")\nos.replace(work/"nas-matches.partial",work/"nas-matches.jsonl")')
+          p.write_text(s)
+          PY
+          python3 -m py_compile "$W/nas-local-match.py"
+          # Apply atomically before the waiting job can execute; never modify any user media.
+          sudo -n /usr/bin/install -m 0600 "$W/nas-local-match.py" "$DEST/nas-local-match.py.tmp"
+          test "$(sha256sum "$W/nas-local-match.py" | cut -d' ' -f1)" = "$(sudo -n /usr/bin/sha256sum "$DEST/nas-local-match.py.tmp" | cut -d' ' -f1)"
+          sudo -n /usr/bin/mv "$DEST/nas-local-match.py.tmp" "$DEST/nas-local-match.py"
+          echo NAS_MATCH_OUTPUT_OWNER_PATCH_STAGED
+          sudo -n /usr/bin/stat -c 'Marker owner %u:%g permissions %a' "$DEST/owner-marker"
+          systemctl --user show immich-nas-hash-batch -p SubState -p Result
+          tail -2 "$W/nas-local-hash-batch.log"
+          for f in ssd4-digests.tsv nas-match-progress.txt nas-matches.jsonl; do
+            if sudo -n /usr/bin/test -e "$DEST/$f"; then sudo -n /usr/bin/stat -c '%n %s bytes owner %u:%g' "$DEST/$f"; fi
           done
-          echo "===== SSD4 DIRECT STAGE ====="
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
-          set -Eeuo pipefail
-          test "$(hostname -s)" = TowerPC
-          systemctl show immich-ssd4-local-stage -p SubState -p Result -p MainPID
-          cat /var/lib/immich-recovery/ssd4-backup-index/local-stage-progress.txt
-          findmnt -n -o SOURCE,TARGET,OPTIONS -M /mnt/ssd4-backup-ro
-          REMOTE
           
