@@ -12,7 +12,7 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Start original Immich release with guarded private staging isolation
+      - name: Diagnose GPU startup failure without changing other workloads
         shell: bash
         run: |
           set -eu
@@ -20,37 +20,23 @@ jobs:
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
           set -eu
           script=$(cat <<'GUEST'
-          set -Eeuo pipefail
+          set -eu
           test "$(hostname -s)" = ImmichDebian12VM
-          test "$(systemctl is-active docker)" = inactive
-          test ! -e /etc/immich-recovery/allow-start
-          /usr/local/sbin/immich-recovery-mount-guard
-          test "$(stat -c '%d:%i' /mnt/immich/Shared)" = "$(stat -c '%d:%i' /mnt/immich/import-synology)"
-          findmnt -n -o OPTIONS -M /mnt/immich/import-synology | grep -Eq '(^|,)ro(,|$)'
-          # Until the legacy server is recreated, refuse service startup without the masking bind.
-          for unit in docker.service immich.service; do
-              printf '[Unit]\nConditionPathIsMountPoint=/mnt/immich/import-synology\n' > "/etc/systemd/system/$unit.d/97-immich-private-staging-transition.conf"
-          done
-          systemctl daemon-reload
-          touch /etc/immich-recovery/allow-start
-          systemctl start docker.service
-          test "$(systemctl is-active docker)" = active
-          echo DOCKER_ACTIVE
           cd /opt/immich
-          docker update --restart=no immich_server >/dev/null
-          docker stop -t 15 immich_server >/dev/null
-          test "$(docker image inspect ghcr.io/immich-app/immich-server:release --format '{{.Id}}')" = sha256:f8d06a32b1b2a81053d78e40bf8e35236b9faefb5c3903ce9ca8712c9ed78445
-          docker compose up -d --no-deps --pull never --force-recreate immich-server
-          docker inspect immich_server | python3 -c 'import json,sys; j=json.load(sys.stdin)[0]; m={x["Destination"]:x for x in j["Mounts"]}; assert m["/import-synology"]["Source"]=="/mnt/immich/Shared" and not m["/import-synology"]["RW"]; assert m["/data"]["Source"]=="/mnt/immich/library" and m["/data"]["RW"]; print("SERVER_MOUNTS_VERIFIED")'
-          umount /mnt/immich/import-synology
-          for unit in docker.service immich.service; do
-              rm "/etc/systemd/system/$unit.d/97-immich-private-staging-transition.conf"
-          done
-          systemctl daemon-reload
-          echo PRIVATE_STAGING_NOT_EXPOSED
-          docker ps -a --format '{{.Names}} {{.Status}} {{.Ports}}'
+          docker compose config --format json | python3 -c 'import sys,json; j=json.load(sys.stdin); print(json.dumps({k:{p:v[p] for p in ("image","runtime","devices","gpus","deploy","extends","volumes","restart") if p in v} for k,v in j["services"].items()},indent=2))'
+          echo COMPOSE_GPU_DIRECTIVES
+          grep -nEi 'extends|hwaccel|nvidia|gpus:|devices:|runtime:|cuda|deploy:|resources:|reservations:|capabilities:' docker-compose.yml || true
+          echo HARDWARE
+          command -v nvidia-smi && nvidia-smi -L || true
+          command -v lspci && lspci -nn | grep -Ei 'vga|3d|nvidia' || true
+          ls -l /dev/nvidia* 2>/dev/null || true
+          docker ps -a --format '{{.Names}} {{.Status}}'
+          echo LOCAL_IMAGES
+          docker image ls --format '{{.Repository}}:{{.Tag}} {{.ID}}' | grep -E 'immich|redis|postgres' || true
+          echo MASK
+          findmnt -n -o SOURCE,OPTIONS -M /mnt/immich/import-synology
           GUEST
           )
-          result=$(qm guest exec 101 --timeout 110 -- /bin/bash -c "$script")
+          result=$(qm guest exec 101 --timeout 60 -- /bin/bash -c "$script")
           printf '%s\n' "$result" | python3 -c 'import json,sys; j=json.load(sys.stdin); print(j.get("out-data","")); print(j.get("err-data","")); assert j.get("exitcode")==0'
           REMOTE
