@@ -12,21 +12,78 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Check media-copy status and independent backup capacity before any source retirement
+      - name: Queue independent media-only backup after verified Synology copy
         shell: bash
         run: |
           set -Eeuo pipefail
+          umask 077
           test "$(hostname -s)" = Docker
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           W="$HOME/.local/state/ssd4-recovery"
-          systemctl --user show immich-synology-media-v3 -p SubState -p Result -p MainPID
-          tr '\r' '\n' < "$W/nas-restore-media.log" | grep -E 'MEDIA_|[0-9]+%|rsync error|FAILED_LINE|Total file size' | tail -4 || true
-          df -h /mnt/synology "$W/new-nfs"
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
+          test "$(loginctl show-user "$(id -un)" -p Linger --value)" = yes
+          test "$(systemctl --user show immich-synology-independent-backup -p MainPID --value)" = 0
+          test -s "$W/media-only.filter"
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'umask 077; cat > "$HOME/.local/state/ssd4-recovery/media-only.filter"' < "$W/media-only.filter"
+          cat > "$W/independent-media-backup.sh" <<'SH'
+          #!/bin/bash
           set -Eeuo pipefail
-          test "$(hostname -s)" = TowerPC
-          test "$(findmnt -n -o SOURCE -M /mnt/immich-backup)" = "$(readlink -f /dev/disk/by-id/ata-WDC_WD1005FBYZ-01YCBB2_WD-WMC6M0H9UJ18-part1)"
-          df -B1 --output=source,size,used,avail,target /mnt/immich-backup
-          qm status 101
-          qm guest exec 101 -- /bin/bash -c 'test ! -e /etc/immich-recovery/allow-start && ! systemctl is-active --quiet docker.service && ! systemctl is-active --quiet docker.socket && ! systemctl is-active --quiet immich.service && echo MAINTENANCE_HOLD_ACTIVE'
+          umask 077
+          W="$HOME/.local/state/ssd4-recovery"
+          exec >> "$W/independent-media-backup.log" 2>&1
+          trap 'echo "FAILED_LINE=$LINENO $(date -Is)"' ERR
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          test "$(hostname -s)" = Docker
+          echo "WAITING_FOR_MEDIA_CHECKSUM_VERIFICATION $(date -Is)"
+          for i in $(seq 1 960); do
+            state=$(systemctl --user show immich-synology-media-v3 -p SubState --value)
+            result=$(systemctl --user show immich-synology-media-v3 -p Result --value)
+            test "$result" = success
+            if test "$state" = exited; then break; fi
+            test "$state" = running
+            sleep 30
+          done
+          test "$state" = exited
+          grep -q '^MEDIA_CHECKSUM_VERIFIED ' "$W/nas-restore-media.log"
+          test -f "$W/nas-restore-media-verify.txt"
+          test ! -s "$W/nas-restore-media-verify.txt"
+          echo "PRIMARY_STAGING_VERIFIED $(date -Is)"
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          umask 077
+          W=/home/joshan/.local/state/ssd4-recovery
+          M="$W/new-nfs"
+          src="$M/import-synology/Joshan/Photos/"
+          base=/mnt/immich-backup
+          dst="$base/Immich-Synology-Media-20270101/Joshan/Photos/"
+          guard() {
+            test "$(hostname -s)" = TowerPC
+            test "$(findmnt -n -t nfs4 -o SOURCE -M "$M")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
+            test "$(findmnt -n -o SOURCE -M "$base")" = "$(readlink -f /dev/disk/by-id/ata-WDC_WD1005FBYZ-01YCBB2_WD-WMC6M0H9UJ18-part1)"
+            test -d "$src"
+            test -s "$W/media-only.filter"
+          }
+          guard
+          needed=$(du -sb "$src" | cut -f1)
+          free=$(df -B1 --output=avail "$base" | tail -1 | tr -d ' ')
+          echo "BACKUP_SOURCE_BYTES=$needed BACKUP_FREE_BYTES=$free"
+          test "$free" -gt "$((needed+10*1024*1024*1024))"
+          test ! -e "$base/Immich-Synology-Media-20270101" || test -d "$dst"
+          mkdir -p "$dst"
+          test "$(realpath "$dst")" = "${dst%/}"
+          echo "INDEPENDENT_BACKUP_STARTED $(date -Is)"
+          /usr/bin/rsync -rtm --no-links --no-devices --no-specials --ignore-existing --partial-dir=.immich-rsync-partial --filter="merge $W/media-only.filter" --no-inc-recursive --info=progress2,stats2 --human-readable --bwlimit=40000 "$src" "$dst"
+          guard
+          echo "INDEPENDENT_BACKUP_CHECKSUM_VERIFICATION $(date -Is)"
+          /usr/bin/rsync -rcnm --no-links --no-devices --no-specials --filter="merge $W/media-only.filter" --out-format='%i' "$src" "$dst" > "$W/independent-backup-verify.txt"
+          test ! -s "$W/independent-backup-verify.txt"
+          sync -f "$dst"
+          echo "INDEPENDENT_BACKUP_VERIFIED $(date -Is)"
           REMOTE
+          echo "BACKUP_VERIFIED_NO_SOURCE_DELETION $(date -Is)"
+          SH
+          chmod 700 "$W/independent-media-backup.sh"
+          bash -n "$W/independent-media-backup.sh"
+          systemd-run --user --unit=immich-synology-independent-backup --setenv=HOME="$HOME" --property=RemainAfterExit=yes --property=Nice=19 /bin/bash "$W/independent-media-backup.sh"
+          sleep 2
+          systemctl --user show immich-synology-independent-backup -p Result -p SubState -p MainPID
+          tail -2 "$W/independent-media-backup.log"
