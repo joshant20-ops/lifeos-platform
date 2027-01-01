@@ -12,68 +12,42 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Harden copy guard and queue coordination
+      - name: Identify actual rsync phase and current file size
         shell: bash
         run: |
           set -Eeuo pipefail
           test "$(hostname -s)" = Docker
           W="$HOME/.local/state/ssd4-recovery"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          # Paused network queues must independently wait for materialisation before writing.
-          python3 - "$W" <<'PY'
-          import pathlib,sys
-          w=pathlib.Path(sys.argv[1])
-          guard="""# MATERIALIZATION_QUEUE_GATE_2164
-          for attempt in $(seq 1 1440); do
-              if state=$(ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n systemctl show immich-ssd4-materialize -p SubState --value'); then
-                  case "$state" in dead|exited|failed) break ;; esac
-              fi
-              state=unconfirmed
-              sleep 15
-          done
-          case "$state" in dead|exited|failed) ;; *) echo MATERIALIZATION_STATE_UNCONFIRMED; exit 1 ;; esac
-          """
-          for name in ("homes-media-restore.sh","shared-photo-queue.sh"):
-              p=w/name;s=p.read_text()
-              if "MATERIALIZATION_QUEUE_GATE_2164" not in s:
-                  mark='test "$(hostname -s)" = Docker\n'
-                  assert s.count(mark)==1
-                  s=s.replace(mark,mark+guard)
-                  t=p.with_suffix('.tmp')
-                  t.write_text(s);t.chmod(0o700);t.replace(p)
+          sudo -n python3 - <<'PY'
+          import pathlib,os,stat,time
+          def collect():
+              out={}
+              for p in pathlib.Path('/proc').iterdir():
+                  if not p.name.isdigit(): continue
+                  try:
+                      if (p/'comm').read_text().strip()!='rsync': continue
+                      args=(p/'cmdline').read_bytes().split(b'\0')
+                      if not any(b'/mnt/synology/' in x or b'/new-nfs/' in x for x in args): continue
+                      io=dict(x.split(':',1) for x in (p/'io').read_text().splitlines())
+                      fd=[]
+                      for f in (p/'fd').iterdir():
+                          try:
+                              target=os.readlink(f)
+                              if not ('/mnt/synology/' in target or '/new-nfs/' in target): continue
+                              s=f.stat()
+                              if not stat.S_ISREG(s.st_mode): continue
+                              pos=int((p/'fdinfo'/f.name).read_text().split('pos:',1)[1].split()[0])
+                              fd.append((s.st_size,pos))
+                          except (OSError,ValueError,IndexError): pass
+                      out[p.name]=(int(io['rchar']),int(io['wchar']),fd)
+                  except (OSError,ValueError,KeyError): continue
+              return out
+          a=collect();time.sleep(10);b=collect()
+          for pid,(r,w,fd) in b.items():
+              old=a.get(pid,(r,w,[]))
+              print('PID',pid,'read_delta_MB',round((r-old[0])/1e6,2),'write_delta_MB',round((w-old[1])/1e6,2),'active_files_size_and_offset_MB',[(round(n/1e6,2),round(p/1e6,2)) for n,p in fd])
           PY
-          bash -n "$W/homes-media-restore.sh"
-          bash -n "$W/shared-photo-queue.sh"
-          echo NETWORK_QUEUES_FAIL_CLOSED_GATE_INSTALLED
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
-          set -Eeuo pipefail
-          B=/var/lib/immich-recovery/ssd4-backup-index
-          # Independent mount guard runs while shared copy is active, even on long files.
-          cat > "$B/shared-copy-guard.sh" <<'SH'
-          #!/bin/bash
-          set -Eeuo pipefail
-          D=/dev/disk/by-id/ata-P3-2TB_9P50427000681
-          N=/home/joshan/.local/state/ssd4-recovery/new-nfs
-          while systemctl is-active --quiet immich-ssd4-shared-copy; do
-              state=$(systemctl show immich-ssd4-shared-copy -p SubState --value)
-              if [[ "$state" = exited ]]; then exit 0; fi
-              if ! { test "$(hostname -s)" = TowerPC &&
-                    test "$(blockdev --getro "$D")" = 1 &&
-                    test "$(blockdev --getro "$D-part1")" = 1 &&
-                    test "$(findmnt -n -o SOURCE -M /mnt/ssd4-backup-ro)" = "$(readlink -f "$D-part1")" &&
-                    findmnt -n -o OPTIONS -M /mnt/ssd4-backup-ro | grep -Eq '(^|,)ro(,|$)' &&
-                    test "$(findmnt -n -o SOURCE -M "$N")" = 192.168.0.205:/mnt/MediaPool4TB/Immich; }; then
-                  echo SHARED_COPY_MOUNT_OR_PROTECTION_CHANGED
-                  systemctl stop immich-ssd4-shared-copy
-                  exit 1
-              fi
-              sleep 5
-          done
-          SH
-          chmod 700 "$B/shared-copy-guard.sh"
-          bash -n "$B/shared-copy-guard.sh"
-          systemd-run --unit=immich-ssd4-shared-copy-guard --property=RemainAfterExit=yes /bin/bash "$B/shared-copy-guard.sh"
-          sleep 1
-          systemctl show immich-ssd4-shared-copy-guard immich-ssd4-shared-copy -p Id -p SubState -p Result
-          cat "$B/shared-copy-progress.txt"
-          REMOTE
+          python3 "$W/immich-transfer-status.py"
+          REMOTE_STATE=$(ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n systemctl show immich-ssd4-shared-copy-guard -p SubState -p Result')
+          printf '%s\n' "$REMOTE_STATE"
