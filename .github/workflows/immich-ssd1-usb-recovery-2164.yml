@@ -16,6 +16,7 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
+          trap 'echo "FAILED_LINE=$LINENO"' ERR
           test "$(hostname -s)" = Docker
           umask 077
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
@@ -24,10 +25,13 @@ jobs:
           S=192.168.0.205:/mnt/MediaPool4TB/Immich
           test "$(findmnt -n -o SOURCE -M "$M")" = "$S"
           test "$(findmnt -n -o SOURCE -M /mnt/synology)" = '192.168.0.202:/volume1/homes'
+          echo "LINGER=$(loginctl show-user "$(id -un)" -p Linger --value)"
           test "$(loginctl show-user "$(id -un)" -p Linger --value)" = yes
           test -d /mnt/synology/Joshan/Photos
           for unit in immich-synology-restore immich-ssd1-stage; do
-            test "$(systemctl --user show "$unit" -p MainPID --value)" = 0
+            pid=$(systemctl --user show "$unit" -p MainPID --value || true)
+            echo "$unit PID=${pid:-absent}"
+            test "${pid:-0}" = 0
           done
           # Directory creation occurs only after verifying exact destination mount.
           sudo -n /usr/bin/mkdir -p "$M/import-synology/Joshan/Photos" "$M/recovery-ssd1/library"
