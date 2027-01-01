@@ -12,31 +12,49 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Inspect verified SSD payload manifest and filter
+      - name: Identify historical account files and reusable verified copies
         shell: bash
         run: |
           set -eu
-          test "$(hostname -s)" = Docker
           W="$HOME/.local/state/ssd4-recovery"
-          echo "=== SSD SOURCE SCHEMA ==="
-          python3 - "$W" <<'PY'
-          import sqlite3,sys,pathlib
-          w=pathlib.Path(sys.argv[1])
-          db=sqlite3.connect((w/'dedup-v2.sqlite').as_uri()+'?mode=ro',uri=True)
-          for name,sql in db.execute("select name,sql from sqlite_master where type='table'"): print(name,sql)
-          print('TSV field shapes:',[(len(c), c[:8] if i==0 and len(c)==64 else 'redacted') for i,c in enumerate((w/'ssd4-digests.tsv').open().readline().rstrip('\n').split('\t'))])
-          PY
-          echo "=== RECOVERY SCRIPTS ==="
-          cat "$W/media-only-clean.py" "$W/media-clean-list.py"
-          grep -nE 'stage|manifest|sha256|backup-ro|dedup-v2|INSERT|CREATE TABLE' "$W/dedup.py" "$W/archive.py"
-          echo "=== STAGE RECORDS ==="
-          find "$W" -maxdepth 1 -type f -printf '%f %s\n' | grep -Ei 'stage|manifest|content|material|match|dedup|archive'
+          test "$(hostname -s)" = Docker
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
           set -eu
-          findmnt /mnt/ssd4-backup-ro
-          test "$(blockdev --getro /dev/sdd)" = 1
-          test "$(blockdev --getro /dev/sdd1)" = 1
-          for r in /mnt/ssd4-backup-ro/Tailor_1/homes/Preanka /mnt/ssd4-backup-ro/Tailor_1/homes/Bharat; do
-            test -d "$r" && printf 'Present: %s\n' "$r"
-          done
+          W=/var/lib/immich-recovery/ssd4-backup-index
+          ls -l "$W" | awk '{print $5,$9}'
+          python3 - "$W" <<'PY'
+          import sqlite3,pathlib,sys,collections
+          w=pathlib.Path(sys.argv[1])
+          for name in ['backup-sha256.sqlite','local-stage.sqlite']:
+              p=w/name; assert p.is_file()
+              d=sqlite3.connect(p.as_uri()+'?mode=ro',uri=True)
+              print(name)
+              for n,s in d.execute("select name,sql from sqlite_master where type='table'"):print(n,s)
+              if name=='backup-sha256.sqlite':
+                  c=collections.Counter()
+                  sizes=collections.Counter()
+                  for p,n,h,s in d.execute('select path,size,sha256,status from files'):
+                      parts=p.split(b'/') if isinstance(p,bytes) else p.encode().split(b'/')
+                      for person in (b'Preanka',b'Bharat'):
+                          if person in parts[:5]:
+                              c[(person,s)]+=1;sizes[(person,s)]+=n
+                  print('Account counts:',[(str(k),v,sizes[k]) for k,v in c.items()])
+                  x=d.execute('select path,length(sha256),typeof(sha256) from files limit 1').fetchone()
+                  print('Path structure (first components only)',x[0].split(b'/')[:2], 'hash shape',x[1:])
+          PY
+          echo "=== Shared copy script identity ==="
+          systemctl show immich-ssd4-shared-copy -p ExecStart -p Result -p SubState
+          echo "=== Mounts ==="
+          findmnt -rn -t nfs4 -o SOURCE,TARGET
           REMOTE
+          echo "=== Verified NAS match metadata ==="
+          python3 - "$W" <<'PY'
+          import pathlib,sys,json,collections
+          w=pathlib.Path(sys.argv[1])
+          p=w/'nas-matches.jsonl'; counts=collections.Counter()
+          with p.open() as f:
+              for l in f:
+                  j=json.loads(l); counts[j.get('scope')]+=1
+          print('Fields',list(j));print('Scopes',counts)
+          PY
+          cat "$W/filter-network-list.py"
