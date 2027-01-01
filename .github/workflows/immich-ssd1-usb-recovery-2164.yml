@@ -1,4 +1,4 @@
-name: Verify native database restore before schema upgrade (#2164)
+name: Enable Immich schema migration and verify native LAN service (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,41 +8,65 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  check:
+  upgrade:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 4
+    timeout-minutes: 8
     steps:
-      - name: Confirm restore transaction and validate counts
+      - name: Apply native schema migration after verified restore
         shell: bash
         run: |
           set -Eeuo pipefail
           W="$HOME/.local/state/ssd4-recovery"
-          ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'bash -s' <<'NAS'
-          midclt call core.get_jobs '[["id","=",1605]]' | python3 -c 'import json,sys; a=json.load(sys.stdin)[0]; print("RESTORE_JOB",a["state"]); print("JOB_ERROR",bool(a.get("error")))'
-          midclt call app.query | python3 -c 'import json,sys; print("APP_STATES",[(a["name"],a["state"]) for a in json.load(sys.stdin)])'
-          NAS
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@TowerPC.Tailor 'sudo -n bash -s' <<'TOWER'
           set -Eeuo pipefail
-          test "$(qm status 101)" = 'status: stopped'
           P=/home/joshan/.local/state/ssd4-recovery/new-nfs
+          test "$(qm status 101)" = 'status: stopped'
           test "$(findmnt -n -o SOURCE "$P")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
           D="$P/.native-migration-2164/restore-helper/final-output"
-          for i in $(seq 1 6); do
-            S=$(cat "$D/status" 2>/dev/null || true)
-            echo "RESTORE_STATUS $S"
-            case "$S" in RESTORE_COMPLETE|FAILED) break;; esac
-            sleep 4
-          done
-          for f in version asset-count user-album-counts media-counts; do if [ -f "$D/$f" ]; then echo "$f"; cat "$D/$f"; fi; done
-          if [ "$S" = FAILED ]; then
-            python3 - "$D/detail.log" <<'PY'
-          import sys
-          s=open(sys.argv[1]).read()
-          for x in ["command not found","Permission denied","could not access file","extension","does not exist","unsupported","out of memory","invalid","ERROR","FATAL","connection refused","could not translate host","password authentication failed"]:
-              print("ERROR_CATEGORY",x,s.lower().count(x.lower()))
-          PY
-          fi
-          test "$S" = RESTORE_COMPLETE
+          test "$(cat "$D/status")" = RESTORE_COMPLETE
           test "$(cat "$D/asset-count")" = "$(cat "$P/.native-migration-2164/final-cutover-2164/asset-count")"
-          echo RESTORE_COUNT_VERIFIED
+          test "$(awk '/MemAvailable:/{print $2}' /proc/meminfo)" -gt 8388608
+          qm set 100 --balloon 10240
           TOWER
+          ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'python3 -' <<'PY'
+          import json,subprocess,time
+          def mid(*a): return json.loads(subprocess.check_output(["midclt","call",*a],stderr=subprocess.PIPE))
+          def job(m,*a):
+              p=subprocess.run(["midclt","call","-job",m,*a],capture_output=True,text=True)
+              print(m,"EXIT",p.returncode,flush=True)
+              if p.returncode: raise SystemExit(1)
+          c=mid("app.config","immich")
+          assert c["postgres"]["data"]["host_path_config"]["path"]=="/mnt/MediaPool4TB/ImmichNativePG2164"
+          assert c["storage"]["data"]["host_path_config"]["path"]=="/mnt/MediaPool4TB/ImmichNativeStage2164/library"
+          assert c["immich"]["additional_envs"]==[{"name":"DB_SKIP_MIGRATIONS","value":"true"}]
+          assert any(x["name"]=="immich-db-restore-2164" for x in mid("app.query"))
+          job("app.stop","immich-db-restore-2164")
+          # Remove only our synthetic helper app configuration; do not remove any images or volumes.
+          m=mid("core.get_methods")["app.delete"]["accepts"]
+          props=m[1].get("properties",{}) if len(m)>1 else {}
+          print("DELETE_OPTIONS",list(props),flush=True)
+          options={k:False for k in ("remove_images","remove_ix_volumes","force_remove_ix_volumes") if k in props}
+          if "remove_images" in props and "remove_ix_volumes" in props:
+              job("app.delete","immich-db-restore-2164",json.dumps(options))
+          else: print("HELPER_STOPPED_DELETE_SCHEMA_UNVERIFIED")
+          c["immich"]["additional_envs"]=[]
+          c["network"]["web_port"]["bind_mode"]="published"
+          c["immich"]["enable_ml"]=False
+          v={k:c[k] for k in ("postgres","redis","storage","immich","network","resources","run_as","TZ") if k in c}
+          job("app.update","immich",json.dumps({"values":v}))
+          print("SCHEMA_MIGRATION_ENABLED",flush=True)
+          PY
+          for i in $(seq 1 30); do
+            if curl -fsS --max-time 4 http://192.168.0.205:30041/api/server/ping; then
+              echo
+              if curl -fsS --max-time 4 http://192.168.0.205:30041/api/server/config | python3 -c 'import json,sys; a=json.load(sys.stdin); print("INITIALIZED",a.get("isInitialized"),"ONBOARDED",a.get("isOnboarded")); assert a.get("isInitialized") is True'; then
+                curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/version
+                echo
+                echo NATIVE_IMMICH_API_READY
+                exit 0
+              fi
+            fi
+            sleep 5
+          done
+          echo NATIVE_API_NOT_READY
+          exit 1
