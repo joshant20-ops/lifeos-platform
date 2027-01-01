@@ -1,4 +1,4 @@
-name: Rehearse PostgreSQL 18 restore in isolated app (#2164)
+name: Verify isolated PostgreSQL restore (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,57 +8,53 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  rehearsal:
+  check:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 5
+    timeout-minutes: 4
     steps:
-      - name: Launch isolated no-network restore rehearsal
+      - name: Check rehearsal result without exporting personal data
         shell: bash
         run: |
           set -Eeuo pipefail
           W="$HOME/.local/state/ssd4-recovery"
-          test "$(hostname -s)" = Docker
+          ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'bash -s' <<'NAS'
+          midclt call core.get_jobs '[["id","=",1582]]' | python3 -c 'import json,sys; a=json.load(sys.stdin)[0]; print("JOB",a["state"],a.get("error"))'
+          midclt call app.query | python3 -c 'import json,sys; print("APP_STATES",[(a["name"],a["state"]) for a in json.load(sys.stdin)])'
+          NAS
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@TowerPC.Tailor 'sudo -n bash -s' <<'TOWER'
           set -Eeuo pipefail
           P=/home/joshan/.local/state/ssd4-recovery/new-nfs
           test "$(findmnt -n -o SOURCE "$P")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
-          D="$P/.native-migration-2164/restore-helper"
-          printf '%s  %s\n' 82f9756c9c82a35903a48820ef21612270d9332060c9f5700dc7674a27bf6008 "$D/source.dump" | sha256sum -c -
-          test ! -e "$D/rehearsal-output"
-          install -d -m 0700 -o 999 -g 999 "$D/rehearsal-output"
-          TOWER
-          ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'python3 -' <<'PY'
-          import json,subprocess
-          def call(*a):
-              return json.loads(subprocess.check_output(["midclt","call",*a]))
-          assert not any(x["name"]=="immich-db-rehearsal-2164" for x in call("app.query"))
-          mem=int(next(l.split()[1] for l in open("/proc/meminfo") if l.startswith("MemAvailable:")))
-          assert mem>1800000, "Insufficient available NAS memory"
-          root="/mnt/MediaPool4TB/Immich/.native-migration-2164/restore-helper"
-          script=r'''
-          set -Eeuo pipefail
-          umask 077
-          exec > /result/detail.log 2>&1
-          echo STARTED > /result/status
-          trap 'echo FAILED > /result/status; sleep 1200' ERR
-          export PGDATA=/tmp/immich-pg18-rehearsal
-          export PGHOST=/tmp
-          export PGUSER=postgres
-          initdb -D "$PGDATA" --username=postgres --auth=trust --encoding=UTF8 --locale=C
-          pg_ctl -D "$PGDATA" -o "-c listen_addresses='' -c unix_socket_directories=/tmp -c shared_preload_libraries=vchord -c shared_buffers=64MB -c maintenance_work_mem=64MB -c max_connections=10" -w start
-          psql -X -At -d postgres -c "SELECT version(); SELECT name,default_version FROM pg_available_extensions WHERE name IN ('vector','vchord','vectors');" > /result/versions
-          createdb immich_rehearsal
-          echo RESTORING > /result/status
-          pg_restore --exit-on-error --single-transaction --no-owner --no-acl -d immich_rehearsal /backup/source.dump
-          psql -X -v ON_ERROR_STOP=1 -At -d immich_rehearsal -c 'SELECT count(*) FROM asset;' > /result/asset-count
-          psql -X -v ON_ERROR_STOP=1 -At -d immich_rehearsal -c 'SELECT extname,extversion FROM pg_extension ORDER BY extname;' > /result/extensions
-          pg_ctl -D "$PGDATA" -m fast -w stop
-          echo RESTORE_COMPLETE > /result/status
-          sleep 1200
-          '''
-          spec={"services":{"rehearsal":{"image":"ghcr.io/immich-app/postgres:18-vectorchord1.5.0@sha256:144a8b17a1ad69b10086b64d5a5a76d360faf40d371f1d9818089329dfa9a122","pull_policy":"never","user":"999:999","entrypoint":["/bin/bash","-c"],"command":[script.replace("$","$$")],"network_mode":"none","cap_drop":["ALL"],"security_opt":["no-new-privileges:true"],"mem_limit":"1g","cpus":1.0,"restart":"no","volumes":[root+"/source.dump:/backup/source.dump:ro",root+"/rehearsal-output:/result:rw"]}}}
-          payload={"app_name":"immich-db-rehearsal-2164","custom_app":True,"custom_compose_config":spec}
-          proc=subprocess.run(["midclt","call","app.create",json.dumps(payload)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
-          if proc.returncode: print("REHEARSAL_LAUNCH_FAILED",proc.returncode); raise SystemExit(1)
-          print("REHEARSAL_JOB",proc.stdout.strip())
+          D="$P/.native-migration-2164/restore-helper/rehearsal-output"
+          for i in $(seq 1 15); do
+            S=$(cat "$D/status" 2>/dev/null || true)
+            echo "REHEARSAL_STATUS $S"
+            case "$S" in RESTORE_COMPLETE|FAILED) break;; esac
+            sleep 4
+          done
+          for f in versions extensions asset-count; do if [ -f "$D/$f" ]; then echo "$f"; cat "$D/$f"; fi; done
+          if [ "$S" = FAILED ]; then
+            python3 - "$D/detail.log" <<'PY'
+          import sys
+          s=open(sys.argv[1]).read()
+          for x in ["command not found","Permission denied","could not access file","extension","does not exist","unsupported","out of memory","invalid","ERROR","FATAL"]:
+              print("ERROR_CATEGORY",x,s.lower().count(x.lower()))
+          print("LAST_ERROR_CLASS", next((line.split(":",2)[0:2] for line in reversed(s.splitlines()) if "ERROR:" in line or "FATAL:" in line),[]))
           PY
+          fi
+          script=$(cat <<'VM'
+          set -Eeuo pipefail
+          test "$(hostname -s)" = ImmichDebian12VM
+          docker exec -i immich_postgres sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At' <<'SQL'
+          SELECT 'TOTAL='||count(*) FROM asset;
+          SELECT 'DATA_PATH='||count(*) FROM asset WHERE "originalPath" LIKE '/data/%';
+          SELECT 'IMPORT_PATH='||count(*) FROM asset WHERE "originalPath" LIKE '/import-synology/%';
+          SELECT 'RELATIVE_UPLOAD='||count(*) FROM asset WHERE "originalPath" LIKE 'upload/%';
+          SELECT 'RELATIVE_LIBRARY='||count(*) FROM asset WHERE "originalPath" LIKE 'library/%';
+          SELECT 'EXTENSION='||extname||':'||extversion FROM pg_extension ORDER BY extname;
+          SQL
+          VM
+          )
+          result=$(qm guest exec 101 --timeout 60 -- /bin/bash -c "$script")
+          printf '%s\n' "$result" | python3 -c 'import json,sys; a=json.load(sys.stdin); print(a.get("out-data","")); print("GUEST_EXIT",a.get("exitcode")); sys.exit(a.get("exitcode",1))'
+          TOWER
