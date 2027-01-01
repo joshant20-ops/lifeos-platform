@@ -12,70 +12,47 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Inspect GPU ownership and verify thumbnail jobs cover historical assets
+      - name: Locate existing shared GPU machine-learning endpoint without changing host
         shell: bash
         run: |
           set -eu
           test "$(hostname -s)" = Docker
           ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'REMOTE'
           set -eu
-          echo ==== PHYSICAL_GPU ====
-          lspci -nnk | grep -A3 -Ei 'VGA compatible controller|3D controller|Display controller' || true
-          ls -l /dev/dri/render* /dev/nvidia* 2>/dev/null || true
-          if command -v nvidia-smi >/dev/null; then nvidia-smi --query-gpu=name,memory.total,memory.used,utilization.gpu --format=csv,noheader || true; fi
-          echo ==== VM_GPU_ASSIGNMENTS ====
-          for vm in 100 101 102; do echo "VM $vm"; qm status "$vm"; qm config "$vm" | grep -E '^(hostpci[0-9]+|machine|bios|vga):' || true; done
-          echo ==== HOST_RESOURCE_PRESSURE ====
-          free -h; uptime
+          test "$(hostname -s)" = TowerPC
+          echo ==== HOST GPU AND RUNTIME ====
+          for c in docker podman nvidia-container-cli nvidia-ctk ctr ollama; do command -v "$c" || true; done
+          systemctl list-unit-files --no-pager --plain | grep -Ei 'immich|gpu|ollama|docker|containerd|lifeos.*ai' | cut -c1-180 || true
+          if command -v docker >/dev/null && systemctl is-active --quiet docker; then
+              docker ps -a --format '{{.Names}} {{.Image}} {{.Status}} {{.Ports}}' | grep -Ei 'immich|gpu|ollama' || true
+              docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | grep -Ei 'immich|cuda' || true
+              docker info --format 'Docker root={{.DockerRootDir}} default runtime={{.DefaultRuntime}}'
+          fi
+          echo ==== CONTAINER INVENTORY ====
+          pct list
+          echo ==== EXPECTED LISTENERS ====
+          ss -lntp | grep -E ':(3003|11434|18114|3004|13003)\b' | cut -c1-200 || true
+          echo ==== HOST DISK ====
+          df -h / /var/lib /mnt/immich-backup
+          echo ==== GPU WORKLOAD ====
+          nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu --format=csv,noheader
+          ollama ps || true
+          echo ==== POTENTIAL ML SERVICE LOCATIONS ====
+          find /opt /etc/systemd/system /usr/local/sbin -maxdepth 4 -iname '*immich*' -print | head -70
+          echo ==== LOCAL ENDPOINT TEST ====
+          for p in 3003 3004 13003; do
+              if curl -fsS --max-time 2 "http://127.0.0.1:$p/ping" >/dev/null 2>&1; then echo "HOST_ML_PING_OK port=$p"; fi
+          done
           script=$(cat <<'GUEST'
-          set -Eeuo pipefail
+          set -eu
           test "$(hostname -s)" = ImmichDebian12VM
-          python3 - <<'PY'
-          import subprocess,json,collections,os,pathlib
-          def query(sql):
-              return subprocess.check_output(['docker','exec','-i','immich_postgres','sh','-c','psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At'],input=sql.encode(),timeout=40).decode().splitlines()
-          orig={}
-          for line in query('SELECT json_build_object(\'id\',id,\'p\',"originalPath",\'type\',type) FROM asset WHERE "deletedAt" IS NULL;'):
-              j=json.loads(line);orig[j['id']]=j['type']
-          root=pathlib.Path('/mnt/immich/library/thumbs')
-          existing={str(pathlib.Path(d).joinpath(f).relative_to('/mnt/immich/library')) for d,ds,fs in os.walk(root) for f in fs}
-          missing=set()
-          present=set()
-          for line in query('SELECT json_build_object(\'id\',f."assetId",\'p\',f.path) FROM asset_file f JOIN asset a ON a.id=f."assetId" WHERE a."deletedAt" IS NULL AND f.type=\'thumbnail\';'):
-              j=json.loads(line);p=j['p']
-              for pre in ('/data/','upload/','/usr/src/app/upload/'):
-                  if p.startswith(pre):p=p[len(pre):];break
-              (present if p in existing else missing).add(j['id'])
-          absent=set(orig)-present-missing
-          def redis(*args,data=None):
-              return subprocess.check_output(['docker','exec','-i','immich_redis','redis-cli','--raw',*args],input=data,timeout=45).decode().splitlines()
-          q='immich_bull:thumbnailGeneration'
-          ids=redis('LRANGE',q+':wait','0','-1')+redis('LRANGE',q+':active','0','-1')
-          ids=[i for i in ids if all(ch.isalnum() or ch in '_:-.' for ch in i)]
-          queued=set()
-          names=collections.Counter()
-          for i in range(0,len(ids),2000):
-              chunk=ids[i:i+2000]
-              vals=redis(data=''.join('HGET '+q+':'+x+' data\n' for x in chunk).encode())
-              for val in vals:
-                  try:
-                      o=json.loads(val)
-                      if not isinstance(o,dict):continue
-                      for k in ('id','assetId'):
-                          if isinstance(o.get(k),str) and o[k] in orig:queued.add(o[k])
-                  except (ValueError,TypeError):pass
-          print('THUMBNAIL_PRESENT',len(present),'REFERENCED_BUT_ABSENT',len(missing),'NOT_YET_REFERENCED',len(absent))
-          print('QUEUE_JOBS',len(ids),'UNIQUE_ASSETS_IDENTIFIED',len(queued))
-          print('STALE_REFERENCES_ALREADY_QUEUED',len(missing&queued),'OF',len(missing))
-          print('UNREFERENCED_ALREADY_QUEUED',len(absent&queued),'OF',len(absent))
-          print('THUMBNAILS_CURRENTLY_PRESENT_FOR_TIMELINE',len(present))
-          PY
-          echo ==== GPU_IN_GUEST ====
-          lspci -nn | grep -Ei 'VGA|3D|display' || true
-          echo ==== CURRENT_CONTAINERS ====
-          docker ps --format '{{.Names}} {{.Status}}'
+          docker exec immich_postgres sh -c 'psql -X -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT value-> '\''machineLearning'\''-> '\''urls'\'' FROM system_metadata WHERE key='\''system-config'\'';"'
+          echo ==== GPU ENDPOINT REACHABILITY ====
+          for p in 3003 3004 13003; do
+              if curl -fsS --max-time 2 "http://192.168.0.201:$p/ping" >/dev/null 2>&1; then echo "GUEST_ML_PING_OK port=$p"; fi
+          done
           GUEST
           )
-          result=$(qm guest exec 101 --timeout 135 -- /bin/bash -c "$script")
+          result=$(qm guest exec 101 --timeout 45 -- /bin/bash -c "$script")
           printf '%s\n' "$result" | python3 -c 'import json,sys; j=json.load(sys.stdin); print(j.get("out-data","")); print(j.get("err-data","")); assert j.get("exitcode")==0'
           REMOTE
