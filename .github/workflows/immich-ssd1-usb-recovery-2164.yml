@@ -12,19 +12,58 @@ jobs:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
-      - name: Inspect home copy queue and target scope status
+      - name: Prioritise Preanka and Bharat safely in existing resumable queue
         shell: bash
         run: |
-          set -eu
+          set -Eeuo pipefail
           test "$(hostname -s)" = Docker
           W="$HOME/.local/state/ssd4-recovery"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          date -Is
-          python3 "$W/immich-transfer-status.py"
+          test "$(findmnt -n -t nfs4 -o SOURCE -M "$W/new-nfs")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
+          test "$(findmnt -n -t nfs4 -o SOURCE -M /mnt/synology)" = '192.168.0.202:/volume1/homes'
+          test "$(systemctl --user show immich-fast-route-coordinator -p SubState --value)" = exited
+          test "$(systemctl --user show immich-fast-route-coordinator -p Result --value)" = success
+          test "$(systemctl --user show immich-synology-homes-v4 -p SubState --value)" = running
+          test "$(systemctl --user show immich-synology-shared-queue -p SubState --value)" = running
+          grep -a '^HOME_MEDIA_COPY_STARTED ' "$W/homes-media-restore.log" | tail -1 | grep -q '^HOME_MEDIA_COPY_STARTED Arpana '
+          ! grep -a -q '^HOME_JOBS_STOPPED ' "$W/shared-photo-queue.log"
+          ! grep -a -q '^HOME_MEDIA_COPY_STARTED Preanka ' "$W/homes-media-restore.log"
+          ! grep -a -q '^HOME_MEDIA_COPY_STARTED Bharat ' "$W/homes-media-restore.log"
+          # Prepare the replacement before stopping anything; the existing copy options remain unchanged.
+          python3 - "$W" <<'PY'
+          import pathlib,sys
+          w=pathlib.Path(sys.argv[1])
+          p=w/'homes-media-restore.sh'
+          s=p.read_text()
+          old='for person in Joshan Arpana Preanka Bharat admin; do'
+          assert s.count(old)==1
+          assert '--ignore-existing --partial-dir=.immich-rsync-partial' in s
+          assert '--remove-source-files' not in s and '--delete' not in s
+          s=s.replace(old,'for person in Preanka Bharat Arpana admin; do')
+          p2=w/'homes-media-priority-2164.sh'
+          p2.write_text(s)
+          p2.chmod(0o700)
+          PY
+          bash -n "$W/homes-media-priority-2164.sh"
+          grep -a -q '^HOME_MEDIA_CHECKSUM_VERIFIED Joshan ' "$W/homes-media-restore.log"
+          # Stop the waiting shared coordinator first to prevent it launching prematurely.
+          systemctl --user stop immich-synology-shared-queue
+          test "$(systemctl --user show immich-synology-shared-queue -p MainPID --value)" = 0
+          ! grep -a -q '^HOME_JOBS_STOPPED ' "$W/shared-photo-queue.log"
+          # rsync's normal termination retains completed files and its partial directory.
+          systemctl --user stop immich-synology-homes-v4
+          test "$(systemctl --user show immich-synology-homes-v4 -p MainPID --value)" = 0
+          systemctl --user reset-failed immich-synology-homes-v4 immich-synology-shared-queue 2>/dev/null || true
+          # Wait for transient units to be garbage collected before reusing the existing unit names.
+          for i in $(seq 1 20); do
+              a=$(systemctl --user show immich-synology-homes-v4 -p LoadState --value)
+              b=$(systemctl --user show immich-synology-shared-queue -p LoadState --value)
+              if test "$a" = not-found && test "$b" = not-found; then break; fi
+              sleep 1
+          done
+          # Use the same unit names so the progress and coordination tooling continue to apply.
+          systemd-run --user --unit=immich-synology-homes-v4 --setenv=HOME="$HOME" --property=Nice=19 --property=RemainAfterExit=yes /bin/bash "$W/homes-media-priority-2164.sh"
+          systemd-run --user --unit=immich-synology-shared-queue --setenv=HOME="$HOME" --property=Nice=19 --property=RemainAfterExit=yes /bin/bash "$W/shared-photo-queue.sh"
+          sleep 3
           systemctl --user show immich-synology-homes-v4 immich-synology-shared-queue -p Id -p SubState -p Result
-          echo '=== homes copy script ==='
-          sed -n '1,240p' "$W/homes-media-restore.sh"
-          echo '=== helper ==='
-          sed -n '1,220p' "$W/filter-network-list.py"
-          echo '=== aggregate markers ==='
-          grep -aE '^(HOME_MEDIA_|LOCAL_REUSED_|WAITING_)' "$W/homes-media-restore.log" | tail -25
+          grep -aE '^(HOME_MEDIA_|LOCAL_REUSED_|WAITING_)' "$W/homes-media-restore.log" | tail -14
