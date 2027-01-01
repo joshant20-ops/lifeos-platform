@@ -1,4 +1,4 @@
-name: Verify isolated PostgreSQL restore (#2164)
+name: Stage native Immich storage and fresh database (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,53 +8,64 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  check:
+  stage:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 4
+    timeout-minutes: 5
     steps:
-      - name: Check rehearsal result without exporting personal data
+      - name: Preserve existing app storage and stage fresh database with migrations held
         shell: bash
         run: |
           set -Eeuo pipefail
           W="$HOME/.local/state/ssd4-recovery"
-          ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'bash -s' <<'NAS'
-          midclt call core.get_jobs '[["id","=",1582]]' | python3 -c 'import json,sys; a=json.load(sys.stdin)[0]; print("JOB",a["state"],a.get("error"))'
-          midclt call app.query | python3 -c 'import json,sys; print("APP_STATES",[(a["name"],a["state"]) for a in json.load(sys.stdin)])'
-          NAS
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@TowerPC.Tailor 'sudo -n bash -s' <<'TOWER'
-          set -Eeuo pipefail
-          P=/home/joshan/.local/state/ssd4-recovery/new-nfs
-          test "$(findmnt -n -o SOURCE "$P")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
-          D="$P/.native-migration-2164/restore-helper/rehearsal-output"
-          for i in $(seq 1 15); do
-            S=$(cat "$D/status" 2>/dev/null || true)
-            echo "REHEARSAL_STATUS $S"
-            case "$S" in RESTORE_COMPLETE|FAILED) break;; esac
-            sleep 4
-          done
-          for f in versions extensions asset-count; do if [ -f "$D/$f" ]; then echo "$f"; cat "$D/$f"; fi; done
-          if [ "$S" = FAILED ]; then
-            python3 - "$D/detail.log" <<'PY'
-          import sys
-          s=open(sys.argv[1]).read()
-          for x in ["command not found","Permission denied","could not access file","extension","does not exist","unsupported","out of memory","invalid","ERROR","FATAL"]:
-              print("ERROR_CATEGORY",x,s.lower().count(x.lower()))
-          print("LAST_ERROR_CLASS", next((line.split(":",2)[0:2] for line in reversed(s.splitlines()) if "ERROR:" in line or "FATAL:" in line),[]))
+          curl -fsS --max-time 5 http://192.168.0.81:2283/api/server/ping
+          curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/config | python3 -c 'import json,sys; a=json.load(sys.stdin); assert a["isInitialized"] is False'
+          ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'python3 -' <<'PY'
+          import os,json,subprocess
+          def mid(*a):
+              return json.loads(subprocess.check_output(["midclt","call",*a],stderr=subprocess.PIPE))
+          def job(method,*a):
+              p=subprocess.run(["midclt","call","-job",method,*a],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+              print(method,"EXIT",p.returncode,flush=True)
+              if p.returncode: raise SystemExit(1)
+          assert mid("pool.query",'[["name","=","MediaPool4TB"]]')[0]["healthy"]
+          apps=mid("app.query")
+          assert any(a["name"]=="immich" and a["state"]=="RUNNING" for a in apps)
+          assert any(a["name"]=="immich-db-rehearsal-2164" for a in apps)
+          job("app.stop","immich-db-rehearsal-2164")
+          c=mid("app.config","immich")
+          assert c["storage"]["data"]["type"]=="ix_volume" and c["postgres"]["data"]["type"]=="ix_volume"
+          assert c["postgres"]["image_selector"]=="vectorchord_18_image"
+          assert not c["immich"]["additional_envs"]
+          dest="MediaPool4TB/ImmichNativePG2164"
+          assert not mid("pool.dataset.query",json.dumps([["id","=",dest]]))
+          d=mid("pool.dataset.create",json.dumps({"name":dest,"type":"FILESYSTEM","comments":"Isolated native Immich migration PG18, issue 2164"}))
+          path="/mnt/"+dest
+          assert d.get("id",d.get("name"))==dest and os.path.isdir(path)
+          print("NEW_DATABASE_DATASET",path,flush=True)
+          job("filesystem.chown",json.dumps({"path":path,"uid":999,"gid":999,"options":{"recursive":False,"traverse":False}}))
+          base="/mnt/MediaPool4TB/ImmichNativeStage2164"
+          for n in ("library","Shared"):
+              p=base+"/"+n
+              assert os.path.isdir(p) and os.stat(p).st_uid==568 and os.path.realpath(p)==p
+          hp=lambda p: {"type":"host_path","host_path_config":{"acl_enable":False,"path":p}}
+          c["postgres"]["data"]=hp(path)
+          c["storage"]["data"]=hp(base+"/library")
+          c["storage"]["additional_storage"]=[dict(hp(base+"/Shared"),read_only=True,mount_path="/import-synology")]
+          c["immich"]["additional_envs"]=[{"name":"DB_SKIP_MIGRATIONS","value":"true"}]
+          c["immich"]["enable_ml"]=False
+          c["network"]["web_port"]["bind_mode"]="exposed"
+          c["TZ"]="Europe/London"
+          # Supply only editable catalog sections; no generated ix_context or password output.
+          v={k:c[k] for k in ("postgres","redis","storage","immich","network","resources","run_as","TZ") if k in c}
+          job("app.update","immich",json.dumps({"values":v}))
+          a=mid("app.get_instance","immich")
+          print("NATIVE_STAGED",a["state"],flush=True)
+          for x in a.get("active_workloads",{}).get("container_details",[]):
+              print("STAGED_SERVICE",x["service_name"],x["state"],flush=True)
+          c=mid("app.config","immich")
+          assert c["postgres"]["data"]["host_path_config"]["path"]==path
+          assert c["storage"]["data"]["host_path_config"]["path"]==base+"/library"
+          assert any(x.get("name")=="DB_SKIP_MIGRATIONS" and x.get("value")=="true" for x in c["immich"]["additional_envs"])
+          print("CONFIG_VERIFIED")
           PY
-          fi
-          script=$(cat <<'VM'
-          set -Eeuo pipefail
-          test "$(hostname -s)" = ImmichDebian12VM
-          docker exec -i immich_postgres sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At' <<'SQL'
-          SELECT 'TOTAL='||count(*) FROM asset;
-          SELECT 'DATA_PATH='||count(*) FROM asset WHERE "originalPath" LIKE '/data/%';
-          SELECT 'IMPORT_PATH='||count(*) FROM asset WHERE "originalPath" LIKE '/import-synology/%';
-          SELECT 'RELATIVE_UPLOAD='||count(*) FROM asset WHERE "originalPath" LIKE 'upload/%';
-          SELECT 'RELATIVE_LIBRARY='||count(*) FROM asset WHERE "originalPath" LIKE 'library/%';
-          SELECT 'EXTENSION='||extname||':'||extversion FROM pg_extension ORDER BY extname;
-          SQL
-          VM
-          )
-          result=$(qm guest exec 101 --timeout 60 -- /bin/bash -c "$script")
-          printf '%s\n' "$result" | python3 -c 'import json,sys; a=json.load(sys.stdin); print(a.get("out-data","")); print("GUEST_EXIT",a.get("exitcode")); sys.exit(a.get("exitcode",1))'
-          TOWER
+          curl -fsS --max-time 5 http://192.168.0.81:2283/api/server/ping
