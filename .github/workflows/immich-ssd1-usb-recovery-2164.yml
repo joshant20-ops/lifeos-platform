@@ -1,4 +1,4 @@
-name: Install guarded automatic prepublication retry supervisor (#2164)
+name: Harden retry fail-closed shell semantics (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,7 +8,7 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  repair:
+  harden:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
@@ -19,104 +19,39 @@ jobs:
           W="$HOME/.local/state/ssd4-recovery"
           K="$W/retirement-continuous"
           Q=/mnt/immich-retirement-nfs-v3-2164/Joshan/.immich-recovery-2164/continuous
-          test "$(systemctl show immich-retirement-continuous-2164 -p ActiveState --value)" = failed
-          test "$(cat "$K/inflight")" = 5399f1a3b64c4547
-          cp -p "$K/verify.template" "$K/verify.template.pre-retry"
-          cp -p "$K/controller.sh" "$K/controller.sh.pre-retry"
+          # Correct shell error handling before permitting automatic recovery.
           python3 - "$K" <<'PY'
           from pathlib import Path
           import sys
-          k=Path(sys.argv[1]);p=k/'verify.template';s=p.read_text()
-          # Explicit diagnostics on each safety guard, without relaxing it.
-          changes={
-          'test "$(qm status 101)" = \'status: stopped\'':'test "$(qm status 101)" = \'status: stopped\' || { echo GUARD_VM101 >&2; exit 1; }',
-          'test "$(blockdev --getro "$D")" = 1':'test "$(blockdev --getro "$D")" = 1 || { echo GUARD_SSD4_DISK_RO >&2; exit 1; }',
-          'test "$(blockdev --getro "$D-part1")" = 1':'test "$(blockdev --getro "$D-part1")" = 1 || { echo GUARD_SSD4_PART_RO >&2; exit 1; }',
-          'test "$(readlink -f "$(findmnt -n -o SOURCE /mnt/ssd4-backup-ro)")" = "$(readlink -f "$D-part1")"':'test "$(readlink -f "$(findmnt -n -o SOURCE /mnt/ssd4-backup-ro)")" = "$(readlink -f "$D-part1")" || { echo GUARD_SSD4_MOUNT >&2; exit 1; }',
-          'test "$(findmnt -n -t nfs,nfs4 -o SOURCE -M "$P")" = \'192.168.0.205:/mnt/MediaPool4TB/Immich\'':'test "$(findmnt -n -t nfs,nfs4 -o SOURCE -M "$P")" = \'192.168.0.205:/mnt/MediaPool4TB/Immich\' || { echo GUARD_TRUENAS_MOUNT >&2; exit 1; }',
-          'test ! -e "$R"':'test ! -e "$R" || { echo GUARD_BATCH_EXISTS >&2; exit 1; }',
-          'install -d -m 0770 -o 999 -g 568 "$R"':'install -d -m 0770 -o 999 -g 568 "$R" || { echo GUARD_WORKSPACE_CREATE >&2; exit 1; }\necho TOWER_GUARDS_PASSED'
-          }
-          for a,b in changes.items():
-           assert a in s,a
-           s=s.replace(a,b,1)
-          s=s.replace('ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@TowerPC.Tailor','ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=12 joshan@TowerPC.Tailor')
-          p.write_text(s)
-          p=k/'controller.sh';s=p.read_text();s=s.replace("trap 'status \"HALTED: inspect journal\"; exit 1' ERR","trap 'rc=$?; status \"HALTED: phase line $LINENO exit $rc\"; exit \"$rc\"' ERR")
-          p.write_text(s)
+          k=Path(sys.argv[1]);p=k/'supervisor.sh';s=p.read_text()
+          a=s.index('recover_unpublished(){\n');b=s.index('\n}\n# Bounded',a)
+          body=s[a+len('recover_unpublished(){\n'):b]
+          body=body.replace('  local ID\n','')
+          prefix='#!/bin/bash\nset -Eeuo pipefail\numask 077\nW="$HOME/.local/state/ssd4-recovery"\nK="$W/retirement-continuous"\nQ=/mnt/immich-retirement-nfs-v3-2164/Joshan/.immich-recovery-2164/continuous\n'
+          (k/'recover-unpublished.sh').write_text(prefix+body+'\n')
+          s=s[:a]+'recover_unpublished(){ bash "$K/recover-unpublished.sh"; }'+s[b+2:]
+          p.with_suffix('.new').write_text(s)
+          p.with_suffix('.new').replace(p)
           PY
-          cat > "$K/supervisor.sh" <<'SH'
-          #!/bin/bash
-          set -Eeuo pipefail
-          umask 077
-          W="$HOME/.local/state/ssd4-recovery"
-          K="$W/retirement-continuous"
-          Q=/mnt/immich-retirement-nfs-v3-2164/Joshan/.immich-recovery-2164/continuous
-          state(){ printf '%s %s\n' "$(date -Is)" "$*" > "$K/status.tmp"; mv "$K/status.tmp" "$K/status"; echo "$*"; }
-          exec 8>"$K/supervisor.lock"
-          flock -n 8
-          recover_unpublished(){
-            # The only automatically recoverable state is a different, fully acknowledged request.
-            # Never clear in-flight state when the NAS saw that request or when any proof is ambiguous.
-            local ID
-            ID=$(cat "$K/inflight")
-            [[ "$ID" =~ ^[0-9a-f]{16}$ ]]
-            mountpoint -q /mnt/immich-retirement-nfs-v3-2164
-            test "$(findmnt -n -t nfs,nfs4 -o SOURCE -M /mnt/immich-retirement-nfs-v3-2164)" = "192.168.0.202:/volume1/homes"
-            python3 - "$K" "$Q" "$ID" <<'PY'
-          import pathlib,sys,json,base64,time
-          k,q=map(pathlib.Path,sys.argv[1:3]);bid=sys.argv[3]
-          assert not (q/'STOP').exists()
-          a=json.loads((q/'ready.json').read_text());assert a['state']=='READY' and 0<=time.time()-a['time']<60
-          req=json.loads(base64.b64decode(json.loads((q/'request.json').read_text())['payload']))
-          ack=json.loads((q/'ack.json').read_text())
-          assert req['batch_id']==ack['batch_id'] and ack['batch_id']!=bid
-          assert ack['state']=='COMPLETE' and ack['expired']==0 and ack['quarantine_retained']==0
-          assert ack['removed']+ack['skipped']==len(req['rows'])
-          ledger=[json.loads(x) for x in (k/'receipts.jsonl').read_text().splitlines() if x]
-          assert any(x['batch_id']==ack['batch_id'] and x['removed']==ack['removed'] and x['bytes']==ack['bytes'] for x in ledger)
-          print('PREPUBLICATION_RECOVERY_PROVEN',bid)
-          PY
-            # If a temporary helper exists, remove only this exact batch-specific helper.
-            # A failed cleanup prevents retry. Native Immich remains untouched.
-            ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 "python3 - '$ID'" <<'PY'
-          import json,subprocess,sys,re
-          assert re.fullmatch('[0-9a-f]{16}',sys.argv[1])
-          def mid(*a):return json.loads(subprocess.check_output(["midclt","call",*a],stderr=subprocess.PIPE))
-          n="immich-retirement-q-"+sys.argv[1]
-          assert mid("app.get_instance","immich")["state"]=="RUNNING"
-          if any(x["name"]==n for x in mid("app.query")):
-              for m,a in [("app.stop",[n]),("app.delete",[n,json.dumps({"remove_images":False,"remove_ix_volumes":False,"force_remove_ix_volumes":False})])]:
-                  p=subprocess.run(["midclt","call","-job",m,*a],capture_output=True)
-                  print(m,p.returncode);assert p.returncode==0
-          assert mid("app.get_instance","immich")["state"]=="RUNNING"
-          PY
-            test "$(cat "$K/inflight")" = "$ID"
-            test ! -e "$K/aborted-$ID"
-            mv "$K/inflight" "$K/aborted-$ID"
-          }
-          # Bounded pre-publication retries, with no automatic replay of a published request.
-          failures=0
-          while true; do
-            test ! -e "$Q/STOP" || { state STOPPED; exit 0; }
-            if test -e "$K/inflight"; then
-              if ! recover_unpublished; then state "HALTED: ambiguous or unavailable prior batch; audit required"; exit 1; fi
-            fi
-            before=$(wc -l < "$K/receipts.jsonl")
-            if bash "$K/controller.sh"; then exit 0; fi
-            after=$(wc -l < "$K/receipts.jsonl")
-            if test "$after" -gt "$before"; then failures=0; fi
-            failures=$((failures+1))
-            if test "$failures" -ge 4; then state "HALTED: repeated failures (4); audit required"; exit 1; fi
-            test -e "$K/inflight" || { state "HALTED: no batch marker; audit required"; exit 1; }
-            state "RETRY WAIT: prepublication check $failures/3 in 30s"
-            sleep 30
-          done
-          SH
-          bash -n "$K/verify.template"
-          bash -n "$K/controller.sh"
           bash -n "$K/supervisor.sh"
-          sudo -n systemctl reset-failed immich-retirement-continuous-2164
+          bash -n "$K/recover-unpublished.sh"
+          # Freeze the exact service briefly to prevent a race with publication.
+          sudo -n systemctl freeze immich-retirement-continuous-2164
+          trap 'sudo -n systemctl thaw immich-retirement-continuous-2164 || true' EXIT
+          python3 - "$K" "$Q" <<'PY'
+          import pathlib,sys,json,base64,time
+          k,q=map(pathlib.Path,sys.argv[1:])
+          bid=(k/'inflight').read_text().strip()
+          r=json.loads(base64.b64decode(json.loads((q/'request.json').read_text())['payload']))
+          a=json.loads((q/'ack.json').read_text())
+          assert r['batch_id']==a['batch_id'] and a['batch_id']!=bid and a['state']=='COMPLETE' and a['quarantine_retained']==0 and a['expired']==0
+          print('FROZEN_PREPUBLICATION_SAFE',bid)
+          PY
+          sudo -n systemctl kill --kill-whom=all --signal=SIGKILL immich-retirement-continuous-2164
+          sudo -n systemctl thaw immich-retirement-continuous-2164
+          trap - EXIT
+          sudo -n systemctl stop immich-retirement-continuous-2164
+          sudo -n systemctl reset-failed immich-retirement-continuous-2164 || true
           sleep 2
           sudo -n systemd-run --unit=immich-retirement-continuous-2164 --uid="$(id -u)" --gid="$(id -g)" --setenv=HOME="$HOME" --property=Nice=15 --property=IOSchedulingClass=idle /bin/bash "$K/supervisor.sh"
           sleep 5
