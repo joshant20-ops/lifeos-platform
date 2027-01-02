@@ -1,4 +1,4 @@
-name: Refresh eligible home media and inspect shared routing (#2164)
+name: Prepare shared photo copy preflight (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,43 +8,24 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  resume:
+  inspect:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 2
     steps:
       - shell: bash
         run: |
-          set -euo pipefail
+          set -eu
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
           W="$HOME/.local/state/ssd4-recovery"
           M="$W/new-nfs"
-          test "$(hostname -s)" = Docker
-          test "$(findmnt -n -t nfs4 -o SOURCE -M "$M")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
-          test "$(findmnt -n -t nfs4 -o SOURCE -M /mnt/synology)" = '192.168.0.202:/volume1/homes'
-          test "$(systemctl --user show immich-synology-homes-v5 -p SubState --value)" = exited
-          test "$(systemctl --user show immich-synology-media-v3 -p SubState --value)" = exited
-          curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/ping
+          systemctl --user show immich-synology-homes-refresh-2164 -p SubState -p MainPID -p Result
           python3 - "$W" <<'PY'
-          import pathlib,sys
+          import pathlib,sys,re
           w=pathlib.Path(sys.argv[1])
-          p=w/'homes-media-arpana-resume-2164.sh'
-          s=p.read_text()
-          assert s.count('for person in Arpana admin; do')==1
-          assert s.count('if test "$person" = Joshan; then args+=(--skip-top-photos); fi')==1
-          assert '--ignore-existing' in s and '--no-links' in s and 'rsync -rcnm' in s
-          s=s.replace('for person in Arpana admin; do','for person in Joshan Preanka Bharat Arpana admin; do')
-          s=s.replace('if test "$person" = Joshan; then args+=(--skip-top-photos); fi','')
-          s=s.replace('homes-media-restore.log','homes-refresh-2164.log')
-          p=w/'homes-media-refresh-2164.sh'
-          p.write_text(s)
-          p.chmod(0o700)
+          for l in (w/'shared-photo-queue.sh').read_text().splitlines():
+              if re.search(r'credential|password|secret|token|ssh |key',l,re.I):continue
+              if re.search(r'shared-photo|synology-photo|import-synology|rsync|clean-list|network-list',l):print(l)
           PY
-          bash -n "$W/homes-media-refresh-2164.sh"
-          sudo -n /usr/bin/test -d "$M/import-synology/Joshan/Photos"
-          systemd-run --user --unit=immich-synology-homes-refresh-2164 --property=Nice=10 --property=RemainAfterExit=yes "$W/homes-media-refresh-2164.sh"
-          sleep 3
-          systemctl --user show immich-synology-homes-refresh-2164 -p MainPID -p SubState -p Result
-          echo SHARED_EXPORT_CHECK
-          timeout 10 showmount -e 192.168.0.202 || true
-          echo TRUENAS_EXISTING_MOUNT_CHECK
-          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 truenas_admin@192.168.0.205 'findmnt -rn -t nfs,nfs4,cifs -o SOURCE,TARGET' || true
+          sudo -n /usr/bin/test -d "$M/import-synology/shared-photo" && echo SHARED_STAGE_EXISTS || true
+          df -B1 --output=avail "$M"
+          if sudo -n -l /usr/bin/mount -t nfs -o ro 192.168.0.202:/volume1/photo /mnt/synology-photo-ro >/dev/null 2>&1; then echo NFS_MOUNT_PERMISSION_AVAILABLE; else echo NFS_MOUNT_PERMISSION_NOT_CONFIRMED; fi
