@@ -1,4 +1,4 @@
-name: Measure Synology free capacity and migration activity (#2164)
+name: Inspect remaining media source access and safe queue (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,7 +8,7 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  status:
+  inspect:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 2
     steps:
@@ -16,23 +16,23 @@ jobs:
         run: |
           set -eu
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
+          W="$HOME/.local/state/ssd4-recovery"
           date -Is
-          mountpoint -q /mnt/synology
-          timeout 12 df -B1 --output=size,used,avail,pcent /mnt/synology
-          systemctl --user list-units --all --type=service --no-legend --plain | awk '$1 ~ /immich|ssd4/ {print $1,$3,$4}'
-          systemctl list-units --all --type=service --no-legend --plain | awk '$1 ~ /immich|ssd4/ {print $1,$3,$4}'
-          python3 - <<'PY'
-          import pathlib,re
-          w=pathlib.Path.home()/'.local/state/ssd4-recovery'
-          for p in sorted(w.glob('*.log')):
-              if not re.search('homes|shared|retire|transfer',p.name,re.I):continue
-              if not p.is_file():continue
-              with p.open('rb') as f:
-                  f.seek(max(0,p.stat().st_size-524288))
-                  s=f.read().decode(errors='replace')
-              for label in ['Total file size','Total transferred file size','Number of regular files transferred']:
-                  m=re.findall(re.escape(label)+r':\s*([\d,.]+(?:[KMGTP])?)',s)
-                  if m:print(p.name,label,m[-6:])
-              m=list(re.finditer(r'([\d,.]+[KMGTP]?)\s+(\d+)%\s+([\d.]+[kKMGT]?B/s)\s+([\d:]+)',s))
-              if m:print(p.name,'LAST_PROGRESS',*m[-1].groups())
+          findmnt -rn -t nfs,nfs4,cifs -o SOURCE,TARGET
+          timeout 10 showmount -e 192.168.0.202 || true
+          systemctl --user show immich-synology-homes-v5 -p Result -p SubState -p MainPID
+          python3 - "$W" <<'PY'
+          import pathlib,sys,re
+          w=pathlib.Path(sys.argv[1])
+          for p in w.iterdir():
+              if p.is_file() and any(x in p.name for x in ('shared','homes-media','media-clean-list','transfer-status')):
+                  print('CONTROL_FILE',p.name,p.stat().st_size)
+          p=w/'homes-media-arpana-resume-2164.sh'
+          if p.exists():
+              print('HOME_SCRIPT')
+              for l in p.read_text().splitlines():
+                  if re.search(r'password|credential|secret|token|ssh |key',l,re.I):continue
+                  print(l)
           PY
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 joshan@192.168.0.201 'findmnt -rn -t nfs,nfs4,cifs -o SOURCE,TARGET; sudo -n qm status 101' || true
+          curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/ping
