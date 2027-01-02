@@ -1,4 +1,4 @@
-name: Verify completed homes transfer totals (#2164)
+name: Measure Synology free capacity and migration activity (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -10,25 +10,29 @@ concurrency:
 jobs:
   status:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 3
+    timeout-minutes: 2
     steps:
       - shell: bash
         run: |
           set -eu
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
-          systemctl --user show immich-synology-homes-v5 -p Result -p ExecMainStatus -p ExecMainExitTimestamp
+          date -Is
+          mountpoint -q /mnt/synology
+          timeout 12 df -B1 --output=size,used,avail,pcent /mnt/synology
+          systemctl --user list-units --all --type=service --no-legend --plain | awk '$1 ~ /immich|ssd4/ {print $1,$3,$4}'
+          systemctl list-units --all --type=service --no-legend --plain | awk '$1 ~ /immich|ssd4/ {print $1,$3,$4}'
           python3 - <<'PY'
-          import pathlib,re,subprocess
+          import pathlib,re
           w=pathlib.Path.home()/'.local/state/ssd4-recovery'
-          for p in sorted(w.glob('homes-*')):
-              if p.is_file() and re.fullmatch(r'homes-[A-Za-z]+-(?:clean-files\.dat|verify\.txt|[^/]*\.log)',p.name):
-                  print(p.name,p.stat().st_size)
-                  if p.name.endswith('.dat'):
-                      with p.open('rb') as f:print('ALLOWLIST_COUNT',sum(c.count(b'\0') for c in iter(lambda:f.read(1048576),b'')))
-          s=subprocess.check_output(['journalctl','--user','-u','immich-synology-homes-v5','--no-pager','-o','cat'],text=True,errors='replace')
-          for label in ['Total file size','Total transferred file size','Number of regular files transferred','Literal data','Total bytes sent']:
-              for m in re.findall(re.escape(label)+r':\s*([\d,.]+(?:[KMGTP])?)',s):print(label,m)
-          for m in re.findall(r'([\d,.]+[KMGTP]?)\s+(\d+)%\s+([\d.]+[kKMGT]?B/s)\s+([\d:]+)',s)[-3:]:print('LAST_PROGRESS',*m)
-          print('JOURNAL_LINES',len(s.splitlines()))
-          print('ERROR_LINES',sum(bool(re.search(r'error|failed|denied',l,re.I)) for l in s.splitlines()))
+          for p in sorted(w.glob('*.log')):
+              if not re.search('homes|shared|retire|transfer',p.name,re.I):continue
+              if not p.is_file():continue
+              with p.open('rb') as f:
+                  f.seek(max(0,p.stat().st_size-524288))
+                  s=f.read().decode(errors='replace')
+              for label in ['Total file size','Total transferred file size','Number of regular files transferred']:
+                  m=re.findall(re.escape(label)+r':\s*([\d,.]+(?:[KMGTP])?)',s)
+                  if m:print(p.name,label,m[-6:])
+              m=list(re.finditer(r'([\d,.]+[KMGTP]?)\s+(\d+)%\s+([\d.]+[kKMGT]?B/s)\s+([\d:]+)',s))
+              if m:print(p.name,'LAST_PROGRESS',*m[-1].groups())
           PY
