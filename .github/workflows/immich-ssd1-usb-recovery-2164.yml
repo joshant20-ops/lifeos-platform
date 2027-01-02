@@ -1,4 +1,4 @@
-name: Classify Immich log failures without exposing media paths (#2164)
+name: Inspect supported log-follow event schema (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -17,21 +17,9 @@ jobs:
           set -euo pipefail
           W="$HOME/.local/state/ssd4-recovery"
           ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'python3 -' <<'PY'
-          import json,subprocess,re,collections
-          def mid(*a):return json.loads(subprocess.check_output(['midclt','call',*a],stderr=subprocess.PIPE))
-          a=mid('app.query','[["id","=","immich"]]')[0]
-          c=next(c for c in a['active_workloads']['container_details'] if c.get('service_name')=='server')
-          cid=c.get('id') or c.get('container_id')
-          if cid:
-              p=subprocess.run(['docker','logs','--tail','10000',cid],capture_output=True,text=True,timeout=30)
-              print('DOCKER_LOG_ACCESS',p.returncode==0)
-              if p.returncode==0:
-                  s=p.stdout+'\n'+p.stderr
-                  for name,pat in {'missing_file':r'ENOENT|no such file|file not found','permissions':r'EACCES|permission denied','decode':r'unsupported image|invalid image|decode|invalid data found|corrupt','io':r'input/output error|EIO','thumbnail':r'thumbnail.*(?:error|fail)|(?:error|fail).*thumbnail','metadata':r'metadata.*(?:error|fail)|(?:error|fail).*metadata','ffmpeg':r'ffmpeg.*(?:error|fail)'}.items():
-                      print('LOG_LINES',name,sum(bool(re.search(pat,l,re.I)) for l in s.splitlines()))
-          try:
-              e=mid('core.get_events')
-              for k in e:
-                  if 'log' in k and 'app' in k:print('EVENT',k)
-          except Exception:print('EVENT_DISCOVERY_UNAVAILABLE')
+          import json,subprocess
+          e=json.loads(subprocess.check_output(['midclt','call','core.get_events']))
+          print(json.dumps(e.get('app.container_log_follow'),default=str)[:5000])
+          p=subprocess.run(['midclt','subscribe','--help'],capture_output=True,text=True)
+          print(p.stdout[:3000])
           PY
