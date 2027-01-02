@@ -1,4 +1,4 @@
-name: Resume private home media transfer to isolated staging (#2164)
+name: Read current media transfer progress (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,49 +8,27 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  resume:
+  status:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 3
+    timeout-minutes: 2
     steps:
-      - name: Resume audited non-overwriting homes-only copy
-        shell: bash
+      - shell: bash
         run: |
-          set -Eeuo pipefail
-          umask 077
+          set -eu
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
-          W="$HOME/.local/state/ssd4-recovery"
-          curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/ping
-          echo
-          test "$(systemctl --user show immich-synology-media-v3 -p SubState --value)" = exited
-          test "$(systemctl --user show immich-synology-media-v3 -p Result --value)" = success
-          test "$(systemctl --user show immich-synology-homes-v4 -p MainPID --value)" = 0
-          test "$(systemctl --user show immich-synology-shared-queue -p MainPID --value)" = 0
-          test "$(systemctl --user show immich-synology-homes-v5 -p MainPID --value)" = 0
-          test "$(findmnt -n -t nfs4 -o SOURCE -M "$W/new-nfs")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
-          test "$(findmnt -n -t nfs4 -o SOURCE -M /mnt/synology)" = '192.168.0.202:/volume1/homes'
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@TowerPC.Tailor 'sudo -n bash -s' <<'TOWER'
-          set -Eeuo pipefail
-          test "$(qm status 101)" = 'status: stopped'
-          test "$(systemctl show immich-ssd4-materialize -p SubState --value)" = exited
-          test "$(systemctl show immich-ssd4-materialize -p Result --value)" = success
-          D=/dev/disk/by-id/ata-P3-2TB_9P50427000681
-          test "$(blockdev --getro "$D")" = 1
-          test "$(blockdev --getro "$D-part1")" = 1
-          TOWER
-          S="$W/homes-media-arpana-resume-2164.sh"
-          bash -n "$S"
-          python3 - "$S" <<'PY'
-          import sys
-          s=open(sys.argv[1]).read()
-          assert '--ignore-existing' in s and '--partial-dir=.immich-rsync-partial' in s and 'media-clean-list.py' in s
-          assert '/import-synology/$person/' in s
-          for forbidden in ('--remove-source-files','--delete','qm start','app.start','rm -rf'):
-              assert forbidden not in s
-          for line in s.splitlines():
-              if line.strip().startswith('for person in '):print('RESUME_SCOPE',line.strip())
+          systemctl --user show immich-synology-homes-v5 -p ActiveState -p SubState -p Result -p MainPID
+          python3 - <<'PY'
+          import pathlib,re
+          p=pathlib.Path.home()/'.local/state/ssd4-recovery/homes-resume-native.log'
+          if p.exists():
+              print('LOG_MTIME',p.stat().st_mtime)
+              with p.open('rb') as f:
+                  f.seek(max(0,p.stat().st_size-262144))
+                  s=f.read().decode(errors='replace')
+              lines=s.replace('\r','\n').splitlines()
+              progress=[l.strip() for l in lines if re.fullmatch(r'\s*[\d,.]+[KMGTP]?\s+\d+%\s+[\d.]+[kKMGT]?B/s\s+[\d:]+(?:\s+\(.*\))?\s*',l)]
+              for l in progress[-3:]:print('PROGRESS',l)
+              for l in lines:
+                  if re.fullmatch(r'(?:HOME_MEDIA_[A-Z_]+|FAILED_LINE|HOME_COPY)[ =].{0,100}',l) and '/' not in l:print(l)
           PY
-          systemd-run --user --unit=immich-synology-homes-v5 --property=RemainAfterExit=yes --property=Nice=15 --property=IOSchedulingClass=idle /bin/bash -c 'umask 077; exec /bin/bash "$1" >> "$2" 2>&1' bash "$S" "$W/homes-resume-native.log"
-          sleep 3
-          systemctl --user show immich-synology-homes-v5 -p ActiveState -p SubState -p MainPID -p Result
-          test "$(systemctl --user show immich-synology-homes-v5 -p SubState --value)" = running
-          echo "COPY_QUEUE_RESUMED"
+          curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/ping
