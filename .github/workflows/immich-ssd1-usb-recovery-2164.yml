@@ -1,4 +1,4 @@
-name: Check existing authorized NAS routes (#2164)
+name: Check safe reuse of existing SMB mount capability (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,32 +8,27 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  check:
+  inspect:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 2
     steps:
       - shell: bash
         run: |
           set -eu
-          export XDG_RUNTIME_DIR=/run/user/$(id -u)
-          W="$HOME/.local/state/ssd4-recovery"
-          systemctl --user show immich-synology-shared-native-2164 immich-synology-homes-refresh-2164 -p Id -p SubState -p Result
-          cat "$W/shared-native-phase.txt" 2>/dev/null || true
-          timeout 8 showmount -e 192.168.0.202 || true
-          echo PI_CONFIGURED_SMB
-          python3 - <<'PY'
-          import pathlib
-          p=pathlib.Path('/etc/fstab')
-          for l in p.read_text().splitlines():
-              a=l.split()
-              if len(a)>3 and a[0].startswith('//192.168.0.202/') and a[2]=='cifs':
-                  print('CONFIGURED_SHARE',a[0], 'credential_reference',any(x.startswith('credentials=') for x in a[3].split(',')))
-          PY
-          echo EXISTING_TRUENAS_KEY
-          if test -r "$W/truenas-immich-recovery" && test -r "$W/truenas-known_hosts"; then
-            ssh -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$W/truenas-known_hosts" -o ConnectTimeout=5 truenas_admin@192.168.0.205 'echo AUTHORIZED; findmnt -rn -t cifs -o SOURCE,TARGET' || true
-          else echo PINNED_PATH_CHECK_REQUIRED; fi
-          echo TOWER_SMB_CONFIG
-          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 joshan@192.168.0.201 'findmnt -rn -t cifs -o SOURCE,TARGET; sudo -n qm status 101; command -v mount.cifs || true; awk '"'"'$1 ~ /^\/\/192\.168\.0\.202\// && $3=="cifs" {print $1,$2,$3}'"'"' /etc/fstab'
-          echo NAS_EXISTING_SSH
-          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 Joshan@192.168.0.202 'echo AUTHORIZED' || true
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 joshan@192.168.0.201 'sudo -n bash -s' <<'SH'
+          set -eu
+          test "$(qm status 101)" = "status: stopped"
+          echo VM101_DISK_MAPPING
+          qm config 101 | grep -E '^(scsi0|sata0|virtio0|boot|agent):'
+          echo HOST_TOOLS
+          for x in mount.cifs smbclient qemu-nbd qemu-img; do command -v "$x" || true; done
+          echo PACKAGE
+          apt-cache policy cifs-utils | head -8
+          echo BACKUP
+          mountpoint -q /mnt/immich-backup && test -f /mnt/immich-backup/Immich-VM-Recovery-20261229-053852/101/vm-101-disk-1.qcow2 && echo VERIFIED_BACKUP_PATH_PRESENT || true
+          echo AVAILABLE
+          df -h /
+          pvesm status
+          echo NBD_ACTIVE
+          for f in /sys/class/block/nbd*/pid; do test ! -e "$f" || { printf '%s ' "$f"; cat "$f"; }; done
+          SH
