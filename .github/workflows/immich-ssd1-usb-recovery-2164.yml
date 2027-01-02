@@ -1,4 +1,4 @@
-name: Queue shared media copy after authorised read-only access (#2164)
+name: Check existing authorized NAS routes (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,67 +8,32 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  queue:
+  check:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 2
     steps:
       - shell: bash
         run: |
-          set -euo pipefail
+          set -eu
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
           W="$HOME/.local/state/ssd4-recovery"
-          M="$W/new-nfs"
-          test "$(findmnt -n -t nfs4 -o SOURCE -M "$M")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
-          sudo -n /usr/bin/test -d "$M/import-synology/shared-photo"
-          umask 077
-          cat > "$W/shared-media-native-2164.sh" <<'SH'
-          #!/bin/bash
-          set -Eeuo pipefail
-          umask 077
-          W="$HOME/.local/state/ssd4-recovery"
-          M="$W/new-nfs"
-          src=/mnt/synology-photo-ro
-          dst="$M/import-synology/shared-photo"
-          exec >> "$W/shared-native-2164.log" 2>&1
-          trap 'echo "FAILED_LINE=$LINENO $(date -Is)"' ERR
-          phase() { printf '%s %s\n' "$1" "$(date -Is)" | tee "$W/shared-native-phase.tmp"; mv "$W/shared-native-phase.tmp" "$W/shared-native-phase.txt"; }
-          test "$(hostname -s)" = Docker
-          sudo -n /usr/bin/mkdir -p "$src"
-          phase WAITING_FOR_AUTHORISED_NFS_EXPORT
-          for i in $(seq 1 1440); do
-            if mountpoint -q "$src"; then break; fi
-            if timeout 10 showmount -e 192.168.0.202 | grep -Eq '^/volume1/photo[[:space:]]'; then
-              if sudo -n /usr/bin/mount -t nfs -o ro 192.168.0.202:/volume1/photo "$src"; then break; fi
-            fi
-            sleep 60
-          done
-          guard() {
-            test "$(findmnt -n -t nfs,nfs4 -o SOURCE -M "$src")" = '192.168.0.202:/volume1/photo'
-            findmnt -n -o OPTIONS -M "$src" | grep -Eq '(^|,)ro(,|$)'
-            test "$(findmnt -n -t nfs4 -o SOURCE -M "$M")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
-            sudo -n /usr/bin/test -d "$dst"
-            test "$(realpath "$dst")" = "$dst"
-          }
-          guard
-          phase INVENTORY
-          list="$W/shared-native-clean-files.dat"
-          sudo -n /usr/bin/python3 "$W/media-clean-list.py" "$src" > "$list.tmp"
-          mv "$list.tmp" "$list"
-          test -s "$list"
-          guard
-          # Preserve all existing versions; report conflicts instead of overwriting.
-          opts=(--no-links --no-devices --no-specials --from0 --files-from="$list")
-          phase COPYING
-          sudo -n /usr/bin/rsync -rtm --ignore-existing --partial-dir=.immich-rsync-partial "${opts[@]}" --no-inc-recursive --info=progress2,stats2 --human-readable --bwlimit=20000 "$src/" "$dst/"
-          guard
-          phase CHECKSUM_VERIFICATION
-          sudo -n /usr/bin/rsync -rcnm "${opts[@]}" --out-format='%i' "$src/" "$dst/" > "$W/shared-native-verify.txt"
-          test ! -s "$W/shared-native-verify.txt"
-          phase VERIFIED
-          SH
-          chmod 700 "$W/shared-media-native-2164.sh"
-          bash -n "$W/shared-media-native-2164.sh"
-          systemd-run --user --unit=immich-synology-shared-native-2164 --property=Nice=15 --property=RemainAfterExit=yes "$W/shared-media-native-2164.sh"
-          sleep 3
-          systemctl --user show immich-synology-shared-native-2164 immich-synology-homes-refresh-2164 -p Id -p MainPID -p SubState -p Result
+          systemctl --user show immich-synology-shared-native-2164 immich-synology-homes-refresh-2164 -p Id -p SubState -p Result
           cat "$W/shared-native-phase.txt" 2>/dev/null || true
+          timeout 8 showmount -e 192.168.0.202 || true
+          echo PI_CONFIGURED_SMB
+          python3 - <<'PY'
+          import pathlib
+          p=pathlib.Path('/etc/fstab')
+          for l in p.read_text().splitlines():
+              a=l.split()
+              if len(a)>3 and a[0].startswith('//192.168.0.202/') and a[2]=='cifs':
+                  print('CONFIGURED_SHARE',a[0], 'credential_reference',any(x.startswith('credentials=') for x in a[3].split(',')))
+          PY
+          echo EXISTING_TRUENAS_KEY
+          if test -r "$W/truenas-immich-recovery" && test -r "$W/truenas-known_hosts"; then
+            ssh -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$W/truenas-known_hosts" -o ConnectTimeout=5 truenas_admin@192.168.0.205 'echo AUTHORIZED; findmnt -rn -t cifs -o SOURCE,TARGET' || true
+          else echo PINNED_PATH_CHECK_REQUIRED; fi
+          echo TOWER_SMB_CONFIG
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 joshan@192.168.0.201 'findmnt -rn -t cifs -o SOURCE,TARGET; sudo -n qm status 101; command -v mount.cifs || true; awk '"'"'$1 ~ /^\/\/192\.168\.0\.202\// && $3=="cifs" {print $1,$2,$3}'"'"' /etc/fstab'
+          echo NAS_EXISTING_SSH
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 Joshan@192.168.0.202 'echo AUTHORIZED' || true
