@@ -1,4 +1,4 @@
-name: Inspect remaining media source access and safe queue (#2164)
+name: Refresh eligible home media and inspect shared routing (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,31 +8,43 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  inspect:
+  resume:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 2
     steps:
       - shell: bash
         run: |
-          set -eu
+          set -euo pipefail
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
           W="$HOME/.local/state/ssd4-recovery"
-          date -Is
-          findmnt -rn -t nfs,nfs4,cifs -o SOURCE,TARGET
-          timeout 10 showmount -e 192.168.0.202 || true
-          systemctl --user show immich-synology-homes-v5 -p Result -p SubState -p MainPID
-          python3 - "$W" <<'PY'
-          import pathlib,sys,re
-          w=pathlib.Path(sys.argv[1])
-          for p in w.iterdir():
-              if p.is_file() and any(x in p.name for x in ('shared','homes-media','media-clean-list','transfer-status')):
-                  print('CONTROL_FILE',p.name,p.stat().st_size)
-          p=w/'homes-media-arpana-resume-2164.sh'
-          if p.exists():
-              print('HOME_SCRIPT')
-              for l in p.read_text().splitlines():
-                  if re.search(r'password|credential|secret|token|ssh |key',l,re.I):continue
-                  print(l)
-          PY
-          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 joshan@192.168.0.201 'findmnt -rn -t nfs,nfs4,cifs -o SOURCE,TARGET; sudo -n qm status 101' || true
+          M="$W/new-nfs"
+          test "$(hostname -s)" = Docker
+          test "$(findmnt -n -t nfs4 -o SOURCE -M "$M")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
+          test "$(findmnt -n -t nfs4 -o SOURCE -M /mnt/synology)" = '192.168.0.202:/volume1/homes'
+          test "$(systemctl --user show immich-synology-homes-v5 -p SubState --value)" = exited
+          test "$(systemctl --user show immich-synology-media-v3 -p SubState --value)" = exited
           curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/ping
+          python3 - "$W" <<'PY'
+          import pathlib,sys
+          w=pathlib.Path(sys.argv[1])
+          p=w/'homes-media-arpana-resume-2164.sh'
+          s=p.read_text()
+          assert s.count('for person in Arpana admin; do')==1
+          assert s.count('if test "$person" = Joshan; then args+=(--skip-top-photos); fi')==1
+          assert '--ignore-existing' in s and '--no-links' in s and 'rsync -rcnm' in s
+          s=s.replace('for person in Arpana admin; do','for person in Joshan Preanka Bharat Arpana admin; do')
+          s=s.replace('if test "$person" = Joshan; then args+=(--skip-top-photos); fi','')
+          s=s.replace('homes-media-restore.log','homes-refresh-2164.log')
+          p=w/'homes-media-refresh-2164.sh'
+          p.write_text(s)
+          p.chmod(0o700)
+          PY
+          bash -n "$W/homes-media-refresh-2164.sh"
+          sudo -n /usr/bin/test -d "$M/import-synology/Joshan/Photos"
+          systemd-run --user --unit=immich-synology-homes-refresh-2164 --property=Nice=10 --property=RemainAfterExit=yes "$W/homes-media-refresh-2164.sh"
+          sleep 3
+          systemctl --user show immich-synology-homes-refresh-2164 -p MainPID -p SubState -p Result
+          echo SHARED_EXPORT_CHECK
+          timeout 10 showmount -e 192.168.0.202 || true
+          echo TRUENAS_EXISTING_MOUNT_CHECK
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 truenas_admin@192.168.0.205 'findmnt -rn -t nfs,nfs4,cifs -o SOURCE,TARGET' || true
