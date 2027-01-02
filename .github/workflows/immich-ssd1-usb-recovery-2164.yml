@@ -1,4 +1,4 @@
-name: Diagnose stalled continuous retirement (#2164)
+name: Test independent uncached NFS heartbeat (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,29 +8,31 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  diagnose:
+  test:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
       - shell: bash
         run: |
           set -Eeuo pipefail
-          W="$HOME/.local/state/ssd4-recovery"
-          Q=/mnt/synology/Joshan/.immich-recovery-2164/continuous
-          python3 "$W/immich-transfer-status.py"
-          echo '=== CONTROLLER LOG (RECENT) ==='
-          sudo -n journalctl -u immich-retirement-continuous-2164 -n 20 --no-pager | grep -E 'WAITING|VERIFYING|AWAITING|HALTED|COMPLETE|PHYSICAL_BACKUP|FRESH_JOB|CANDIDATES|tested|Traceback|Error|app.stop|app.delete' || true
-          echo '=== QUEUE SAFETY STATE ==='
-          python3 - "$W" "$Q" <<'PY'
-          from pathlib import Path
-          import json,sys
-          w,q=map(Path,sys.argv[1:])
-          k=w/'retirement-continuous'
-          print('PI_INFLIGHT', (k/'inflight').exists())
-          print('STOP_REQUEST', (q/'STOP').exists())
-          for n in ('ready.json','ack.json'):
-           try:
-            d=json.loads((q/n).read_text());print(n,{k:v for k,v in d.items() if k in ('state','batch_id','time','removed','skipped','bytes','quarantine_retained','expired','reason')})
-           except Exception as e:print(n,type(e).__name__)
+          echo '=== CURRENT NFS ==='
+          findmnt -n -o SOURCE,FSTYPE,OPTIONS -M /mnt/synology
+          Q=/mnt/immich-retirement-nfs-test-2164
+          sudo -n mkdir -p "$Q"
+          test ! "$(findmnt -n -M "$Q" || true)"
+          V=$(findmnt -n -o OPTIONS -M /mnt/synology | tr ',' '\n' | sed -n 's/^vers=//p')
+          test -n "$V"
+          sudo -n timeout 25 mount -t nfs -o "ro,vers=$V,nosharecache,actimeo=0,lookupcache=none" 192.168.0.202:/volume1/homes "$Q"
+          trap 'sudo -n umount "$Q"' EXIT
+          findmnt -n -o SOURCE,FSTYPE,OPTIONS -M "$Q"
+          python3 - "$Q" <<'PY'
+          import pathlib,sys,time,json
+          rel='Joshan/.immich-recovery-2164/continuous/ready.json'
+          for _ in range(2):
+           for name,root in [('CURRENT','/mnt/synology'),('UNCACHED',sys.argv[1])]:
+            p=pathlib.Path(root)/rel
+            d=json.loads(p.read_text())
+            print(name,d['state'],'age',round(time.time()-d['time']),'inode',p.stat().st_ino)
+           time.sleep(12)
           PY
           
