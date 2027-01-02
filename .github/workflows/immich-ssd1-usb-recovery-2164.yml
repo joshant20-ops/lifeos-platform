@@ -1,4 +1,4 @@
-name: Reuse existing authorized read-only SMB connection on Tower (#2164)
+name: Start shared media migration over verified existing SMB (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,53 +8,76 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  mount:
+  start:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
       - shell: bash
         run: |
           set -euo pipefail
-          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 joshan@192.168.0.201 'sudo -n bash -s' <<'SH'
-          set -euo pipefail
-          umask 077
-          test "$(hostname -s)" = TowerPC
+          export XDG_RUNTIME_DIR=/run/user/$(id -u)
+          W="$HOME/.local/state/ssd4-recovery"
+          test "$(systemctl --user show immich-synology-shared-native-2164 -p SubState --value)" = running
+          grep -q '^WAITING_FOR_AUTHORISED_NFS_EXPORT ' "$W/shared-native-phase.txt"
+          ! mountpoint -q /mnt/synology-photo-ro
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@192.168.0.201 'sudo -n bash -s' <<'SH'
+          set -eu
           test "$(qm status 101)" = 'status: stopped'
-          I=/mnt/immich-backup/Immich-VM-Recovery-20261229-053852/101/vm-101-disk-1.qcow2
-          N=/dev/nbd15
-          R=/mnt/immich-smb-config-ro-2164
           S=/mnt/immich-shared-smb-ro-2164
-          test -f "$I"
-          mountpoint -q /mnt/immich-backup
-          test "$(cat /sys/class/block/nbd15/size)" = 0
-          test ! -e /sys/class/block/nbd15/pid
-          install -d -m 0700 "$R" "$S"
-          ! mountpoint -q "$R"
-          ! mountpoint -q "$S"
-          connected=0
-          cleanup() {
-            if mountpoint -q "$R"; then umount "$R"; fi
-            if test "$connected" = 1; then qemu-nbd --disconnect "$N" >/dev/null; fi
-          }
-          trap cleanup EXIT
-          qemu-nbd --read-only --format=qcow2 --connect="$N" "$I"
-          connected=1
-          udevadm settle
-          test "$(blockdev --getro "$N")" = 1
-          test "$(lsblk -dn -o FSTYPE "${N}p2")" = ext4
-          test "$(blockdev --getro "${N}p2")" = 1
-          mount -t ext4 -o ro,noload "${N}p2" "$R"
-          C="$R/root/.smbcredentials_synology"
-          test -f "$C"
-          test "$(realpath "$C")" = "$C"
-          test "$(stat -c %u "$C")" = 0
-          mode=$(stat -c %a "$C")
-          test "$((8#$mode & 077))" = 0
-          # Use existing authorized mount configuration in place; no secret readout or copy.
-          mount -t cifs //192.168.0.202/photo "$S" -o "ro,credentials=$C,vers=3.0,sec=ntlmssp,nosuid,nodev,noexec"
           test "$(findmnt -n -t cifs -o SOURCE -M "$S")" = //192.168.0.202/photo
           findmnt -n -o OPTIONS -M "$S" | grep -Eq '(^|,)ro(,|$)'
-          test -d "$S"
-          echo SHARED_SMB_READ_ONLY_READY
-          df -B1 --output=avail "$S"
+          install -d -m 0700 /var/lib/immich-recovery/shared-smb-2164
           SH
+          systemctl --user stop immich-synology-shared-native-2164
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@192.168.0.201 'sudo -n tee /var/lib/immich-recovery/shared-smb-2164/media-clean-list.py >/dev/null' < "$W/media-clean-list.py"
+          local_hash=$(sha256sum "$W/media-clean-list.py" | cut -d' ' -f1)
+          remote_hash=$(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@192.168.0.201 'sudo -n sha256sum /var/lib/immich-recovery/shared-smb-2164/media-clean-list.py' | cut -d' ' -f1)
+          test "$local_hash" = "$remote_hash"
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@192.168.0.201 'sudo -n tee /var/lib/immich-recovery/shared-smb-2164/copy.sh >/dev/null' <<'SH'
+          #!/bin/bash
+          set -Eeuo pipefail
+          umask 077
+          W=/var/lib/immich-recovery/shared-smb-2164
+          src=/mnt/immich-shared-smb-ro-2164
+          M=/home/joshan/.local/state/ssd4-recovery/new-nfs
+          dst="$M/import-synology/shared-photo"
+          exec >> "$W/copy.log" 2>&1
+          trap 'echo "FAILED_LINE=$LINENO $(date -Is)"' ERR
+          phase() { printf '%s %s\n' "$1" "$(date -Is)" | tee "$W/phase.tmp"; mv "$W/phase.tmp" "$W/phase.txt"; }
+          guard() {
+            test "$(hostname -s)" = TowerPC
+            test "$(findmnt -n -t cifs -o SOURCE -M "$src")" = //192.168.0.202/photo
+            findmnt -n -o OPTIONS -M "$src" | grep -Eq '(^|,)ro(,|$)'
+            test "$(findmnt -n -t nfs,nfs4 -o SOURCE -M "$M")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
+            test -d "$dst"
+            test "$(realpath "$dst")" = "$dst"
+          }
+          guard
+          phase INVENTORY
+          list="$W/clean-files.dat"
+          python3 "$W/media-clean-list.py" "$src" > "$list.tmp"
+          mv "$list.tmp" "$list"
+          test -s "$list"
+          guard
+          opts=(--no-links --no-devices --no-specials --from0 --files-from="$list")
+          phase COPYING
+          rsync -rtm --ignore-existing --partial-dir=.immich-rsync-partial "${opts[@]}" --no-inc-recursive --info=progress2,stats2 --human-readable --bwlimit=20000 "$src/" "$dst/"
+          guard
+          phase CHECKSUM_VERIFICATION
+          rsync -rcnm "${opts[@]}" --out-format='%i' "$src/" "$dst/" > "$W/verify.txt"
+          test ! -s "$W/verify.txt"
+          phase VERIFIED
+          SH
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@192.168.0.201 'sudo -n bash -s' <<'SH'
+          set -eu
+          W=/var/lib/immich-recovery/shared-smb-2164
+          chmod 700 "$W/copy.sh"
+          bash -n "$W/copy.sh"
+          python3 -m py_compile "$W/media-clean-list.py"
+          systemd-run --unit=immich-shared-smb-2164 --property=Nice=15 --property=RemainAfterExit=yes "$W/copy.sh"
+          sleep 3
+          systemctl show immich-shared-smb-2164 -p SubState -p MainPID -p Result
+          cat "$W/phase.txt"
+          SH
+          systemctl --user show immich-synology-homes-refresh-2164 -p SubState -p MainPID -p Result
+          curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/ping
