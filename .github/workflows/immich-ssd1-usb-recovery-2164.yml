@@ -1,4 +1,4 @@
-name: Inspect supported log-follow event schema (#2164)
+name: Summarize Immich thumbnail and metadata error causes (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -17,9 +17,20 @@ jobs:
           set -euo pipefail
           W="$HOME/.local/state/ssd4-recovery"
           ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'python3 -' <<'PY'
-          import json,subprocess
-          e=json.loads(subprocess.check_output(['midclt','call','core.get_events']))
-          print(json.dumps(e.get('app.container_log_follow'),default=str)[:5000])
-          p=subprocess.run(['midclt','subscribe','--help'],capture_output=True,text=True)
-          print(p.stdout[:3000])
+          import json,subprocess,re,collections
+          a=json.loads(subprocess.check_output(['midclt','call','app.query','[["id","=","immich"]]']))[0]
+          c=next(c for c in a['active_workloads']['container_details'] if c.get('service_name')=='server')
+          cid=c.get('id') or c.get('container_id')
+          args={'app_name':'immich','container_id':cid,'tail_lines':10000}
+          try:
+              p=subprocess.run(['midclt','subscribe','-n','10000','-t','18','app.container_log_follow:'+json.dumps(args,separators=(',',':'))],capture_output=True,timeout=25)
+              raw=p.stdout.decode(errors='replace')
+              print('SUBSCRIBE_RETURN',p.returncode,'OUTPUT_BYTES',len(raw))
+          except subprocess.TimeoutExpired as e:
+              raw=(e.stdout or b'').decode(errors='replace');print('SUBSCRIBE_TIMEOUT_WITH_BYTES',len(raw))
+          # Never print actual logs, asset identifiers or paths.
+          lines=raw.splitlines()
+          for name,pat in {'missing_file':r'ENOENT|no such file|file not found','permission_denied':r'EACCES|permission denied','decode_invalid':r'unsupported image|invalid image|invalid data found|corrupt|unable to decode|premature end|bad jpeg','io_error':r'input/output error|\bEIO\b','thumbnail_error':r'thumbnail.*(?:error|fail)|(?:error|fail).*thumbnail','metadata_error':r'metadata.*(?:error|fail)|(?:error|fail).*metadata','ffmpeg_error':r'ffmpeg.*(?:error|fail)|(?:error|fail).*ffmpeg','unsupported':r'unsupported|not supported','timeout':r'timed out|timeout','exiftool_error':r'exiftool.*(?:error|fail)|(?:error|fail).*exiftool','storage_full':r'ENOSPC|no space left','sharp_error':r'sharp.*(?:error|fail)|(?:error|fail).*sharp'}.items():
+              print('MATCHED_LOG_LINES',name,sum(bool(re.search(pat,l,re.I)) for l in lines))
+          print('LOG_LINES',len(lines))
           PY
