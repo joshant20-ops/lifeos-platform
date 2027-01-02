@@ -1,4 +1,4 @@
-name: Make terminal migration status unambiguous (#2164)
+name: Correct finished phase and live capacity display (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -17,55 +17,21 @@ jobs:
           set -euo pipefail
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
           W="$HOME/.local/state/ssd4-recovery"
-          umask 077
           python3 - "$W" <<'PY'
           import pathlib,sys
           w=pathlib.Path(sys.argv[1])
-          p=w/'immich-transfer-status.py'
-          s=p.read_text()
-          def replace(old,new):
-              global s
-              assert s.count(old)==1,old[:100]
-              s=s.replace(old,new)
-          replace("        print('Verified accounts this run:',len(set(verified)),'/ 5')",
-                  """        verified=set(verified)
-                  print('Verified accounts:',len(verified),'/ 5')
-                  print('['+'#'*(len(verified)*8)+'-'*((5-len(verified))*8)+'] '+str(len(verified)*20)+'% (accounts)')
-                  for account in ('Joshan','Preanka','Bharat','Arpana','admin'):
-                      display='VERIFIED' if account in verified else 'CHECKING' if state=='running' and account==who else 'PENDING'
-                      print('  '+account+': '+display)""".replace('                  ','        '))
-          replace("    print('State:',state,'| Result:',res)","    print('Job:', 'RUNNING (not finished)' if state=='running' else 'CHECKSUM VERIFIED' if state=='exited' and res=='success' else state.upper()+' / '+res)")
-          replace("    if state!='running':\n        if state=='exited' and res=='success':print('Completed successfully')\n        return\n    total=", "    total=")
-          replace("    if total:print('Scope size:',total[-1]+'B')\n    if copied:print('New data copied:',copied[-1]+'B')",
-                  """    if total and (state=='running' or TOWER):print('Current scope:',total[-1]+'B')
-              if copied and (state=='running' or TOWER):print('New data copied in this pass:',copied[-1]+'B')
-              if state!='running':
-                  if state=='exited' and res=='success':print('Staging copy + checksum pass finished; not imported/deleted.')
-                  return""".replace('              ','    '))
-          replace("        print('Copy ETA: finished; checksum ETA not reported by rsync')","        print('Copy pass finished. CHECKSUM STILL RUNNING.')\n        print('Checksum ETA: unavailable (rsync reports no exact progress)')")
-          replace("        print('\\nNo source deletion by either copy job.')",'''        print('\\n===== IMMICH / SYNOLOGY =====')
-                  pong=cmd(['curl','-fsS','--max-time','3','http://192.168.0.205:30041/api/server/ping'],4)
-                  print('Immich API:', 'ONLINE' if 'pong' in pong else 'UNREACHABLE / UNKNOWN')
-                  print('New staged media import: not yet confirmed')
-                  print('Original / thumbnail / backup proof: pending per-file checks')
-                  print('Source deletion by transfer jobs: NONE')
-                  print('Last CONFIRMED source retirement: 97 files / 101.6 MB (2 Jan, 00:02 GMT)')
-                  print('Retirement total is last recorded audit, not a live counter.')
-                  raw=cmd(['df','-B1','--output=size,used,avail,pcent','/mnt/synology'],4)
-                  src=cmd(['findmnt','-n','-o','SOURCE','-M','/mnt/synology'],3).strip()
-                  if src=='192.168.0.202:/volume1/homes' and raw.strip():
-                      try:
-                          total,used,avail,pct=raw.strip().splitlines()[-1].split()
-                          print('Synology: %.1f GiB free / %.1f GiB total (%s used)'%(int(avail)/2**30,int(total)/2**30,pct))
-                      except (ValueError,IndexError):print('Synology capacity unavailable')
-                  else:print('Synology capacity unavailable')
-                  print('OVERALL MIGRATION: NOT YET VERIFIED COMPLETE')'''.replace('                  ','        '))
+          s=(w/'immich-transfer-status.py').read_text()
+          old="    print('Job:', 'RUNNING (not finished)'"
+          assert s.count(old)==1
+          s=s.replace(old,"    if state=='exited' and res=='success':phase='VERIFIED';who=''\n"+old)
+          old="['findmnt','-n','-o','SOURCE','-M','/mnt/synology']"
+          assert s.count(old)==1
+          s=s.replace(old,"['findmnt','-n','-t','nfs,nfs4','-o','SOURCE','-M','/mnt/synology']")
           (w/'immich-transfer-status.next.py').write_text(s)
           PY
           python3 -m py_compile "$W/immich-transfer-status.next.py"
           ssh -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@192.168.0.201 'sudo -n tee /var/lib/immich-recovery/shared-smb-2164/monitor.next.py >/dev/null' < "$W/immich-transfer-status.next.py"
           ssh -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@192.168.0.201 'sudo -n /usr/bin/python3 -m py_compile /var/lib/immich-recovery/shared-smb-2164/monitor.next.py && sudo -n chmod 700 /var/lib/immich-recovery/shared-smb-2164/monitor.next.py && sudo -n mv /var/lib/immich-recovery/shared-smb-2164/monitor.next.py /var/lib/immich-recovery/shared-smb-2164/monitor.py'
-          cp -n "$W/immich-transfer-status.py" "$W/immich-transfer-status.pre-clarity-2164.py"
           chmod 700 "$W/immich-transfer-status.next.py"
           mv "$W/immich-transfer-status.next.py" "$W/immich-transfer-status.py"
           python3 "$W/immich-transfer-status.py"
