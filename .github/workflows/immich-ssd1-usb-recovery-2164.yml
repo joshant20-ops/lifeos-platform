@@ -1,4 +1,4 @@
-name: Test and stage guarded first retirement batch (#2164)
+name: Inspect safe resume prerequisites after native cutover (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,187 +8,53 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  stage:
+  inspect:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 5
+    timeout-minutes: 4
     steps:
-      - name: Stage only fresh verified candidates and test retirement on fake files
+      - name: Inspect migration queue configuration and current app
         shell: bash
         run: |
           set -Eeuo pipefail
-          umask 077
+          export XDG_RUNTIME_DIR=/run/user/$(id -u)
           W="$HOME/.local/state/ssd4-recovery"
-          N=/mnt/synology/Joshan/.immich-recovery-2164
-          findmnt -rn -t nfs,nfs4 -o SOURCE,TARGET | grep -Fx "192.168.0.202:/volume1/homes /mnt/synology"
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@TowerPC.Tailor 'sudo -n bash -s' > "$N/retirement-first-fresh.json.partial" <<'TOWER'
+          curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/ping
+          echo
+          for u in immich-synology-media-v3 immich-synology-homes-v4 immich-synology-shared-queue immich-homes-materialize; do
+            echo "$u"
+            systemctl --user show "$u" -p ActiveState -p SubState -p Result -p MainPID
+          done
+          findmnt -rn -t nfs,nfs4,cifs -o SOURCE,TARGET | grep -E '192\.168\.0\.20[25]:|//192\.168\.0\.20[25]/' || true
+          python3 - "$W" <<'PY'
+          import pathlib,sys,re
+          w=pathlib.Path(sys.argv[1])
+          for p in sorted(w.glob('*.sh')):
+              if any(x in p.name for x in ('homes','shared','media-v3','synology')):
+                  print('SCRIPT',p.name)
+                  if 'homes-media' in p.name:
+                      for i,line in enumerate(p.read_text().splitlines(),1):
+                          if re.search(r'password|secret|token|credential|authorization|api.key',line,re.I):continue
+                          if re.search(r'rsync|mount|qm |guest|hold|maintenance|verify|systemctl|source|target|status|[A-Z_]+=',line,re.I):print(i,line)
+          PY
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@TowerPC.Tailor 'sudo -n bash -s' <<'TOWER'
           set -Eeuo pipefail
+          qm status 101
+          D=/dev/disk/by-id/ata-P3-2TB_9P50427000681
+          test "$(blockdev --getro "$D")" = 1
+          test "$(blockdev --getro "$D-part1")" = 1
           P=/home/joshan/.local/state/ssd4-recovery/new-nfs
           test "$(findmnt -n -o SOURCE "$P")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
-          D="$P/.native-migration-2164/restore-helper/retirement-audit-v1/fresh-batch"
-          for i in $(seq 1 18); do
-            S=$(cat "$D/fresh-status" 2>/dev/null || true)
-            echo "FRESH_STATUS $S" >&2
-            case "$S" in COMPLETE|FAILED) break;; esac
-            sleep 5
-          done
-          test "$S" = COMPLETE
-          cat "$D/fresh-counts.json" >&2; echo >&2
-          cat "$D/fresh-verified.json"
+          df -h "$P"
           TOWER
-          python3 - "$N" <<'PY'
-          import pathlib,sys,json,time,hashlib,os,tempfile,subprocess,base64
-          p=pathlib.Path(sys.argv[1]);manifest=p/'retirement-first-fresh.json.partial'
-          data=manifest.read_bytes();r=json.loads(data)
-          assert 0<len(r['rows'])<=100
-          assert 0<=time.time()-r['verified_at']<900
-          assert all(x['scope']=='shared-photo' for x in r['rows'])
-          dedup={x['relative_b64'] for x in r['rows']}
-          assert len(dedup)==len(r['rows'])
-          print('FRESH_VERIFIED',len(r['rows']))
-          src=r'''
-          import base64, collections, fcntl, hashlib, json, os, pathlib, re, stat, sys, time, uuid
-          ROOT='/volume1/photo'
-          W=pathlib.Path('/volume1/homes/Joshan/.immich-recovery-2164')
-          EXPECTED='MANIFEST_SHA'
-          ALLOW=set('jpg jpeg png gif bmp webp tif tiff heic heif avif dng cr2 cr3 nef arw raw raf orf rw2 mp4 mov avi mkv m4v mpg mpeg mts m2ts 3gp webm wmv'.split())
-          EXCLUDE={'documents','document','houses','system reports','@eadir','@tmp','@app'}
-          if os.geteuid()!=0:raise SystemExit('Run on Synology as root')
-          if sys.argv[1:]!=['--apply']:raise SystemExit('Explicit --apply required')
-          raw=(W/'retirement-first-fresh.json').read_bytes()
-          if hashlib.sha256(raw).hexdigest()!=EXPECTED:raise SystemExit('Manifest changed; stop')
-          envelope=json.loads(raw)
-          def fresh():return 0<=time.time()-envelope['verified_at']<3600
-          if not fresh():raise SystemExit('Verification expired; refresh required')
-          rows=envelope['rows']
-          if not 0<len(rows)<=100 or len({r['relative_b64'] for r in rows})!=len(rows):raise SystemExit('Bad batch size')
-          if os.path.realpath(ROOT)!=ROOT or not os.path.isdir(ROOT):raise SystemExit('Unexpected source root')
-          os.umask(0o077)
-          audit=W/'retirement-audit-2164'
-          audit.mkdir(mode=0o700,exist_ok=True)
-          ast=audit.lstat()
-          if not stat.S_ISDIR(ast.st_mode) or ast.st_uid!=os.geteuid() or ast.st_mode&0o077:raise SystemExit('Unsafe audit directory')
-          lock=os.open(str(audit/'lock'),os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
-          fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-          batch=uuid.uuid4().hex
-          logfd=os.open(str(audit/(batch+'.jsonl')),os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
-          log=os.fdopen(logfd,'w',encoding='utf-8')
-          def record(event,r,**kw):
-              log.write(json.dumps({'event':event,'time':time.time(),'relative_b64':r['relative_b64'],'sha256':r['sha256'],'size':r['size'],**kw})+'\n')
-              log.flush();os.fsync(log.fileno())
-          ad=os.open(str(audit),os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW);os.fsync(ad);os.close(ad)
-          rootfd=os.open(ROOT,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
-          quarantine='.immich-retire-2164-'+batch
-          os.mkdir(quarantine,0o700,dir_fd=rootfd)
-          qfd=os.open(quarantine,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=rootfd)
-          os.fsync(rootfd)
-          results=collections.Counter();total=0;halt=False
-          def ident(s):return(s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
-          def same_object(s):return(s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns)
-          def digest(fd):
-              os.lseek(fd,0,os.SEEK_SET);h=hashlib.sha256()
-              while True:
-                  b=os.read(fd,4*1024*1024)
-                  if not b:break
-                  h.update(b)
-              return h.hexdigest()
-          def clean_folder(parent):
-              for name in os.listdir(parent):
-                  s=os.stat(name,dir_fd=parent,follow_symlinks=False)
-                  if stat.S_ISDIR(s.st_mode):continue
-                  if not stat.S_ISREG(s.st_mode):raise ValueError('nonregular_sibling')
-                  if name.lower() in {'thumbs.db','desktop.ini','.ds_store'}:continue
-                  if name.rpartition('.')[2].lower() not in ALLOW:raise ValueError('non_media_sibling')
-          for r in rows:
-              if not fresh():results['expired']+=1;break
-              fd=parent=hold=None;moved=False
-              try:
-                  if r['scope']!='shared-photo' or not re.fullmatch('[0-9a-f]{64}',r['sha256']):raise ValueError('manifest')
-                  rel=base64.b64decode(r['relative_b64'],validate=True).decode('utf-8','strict')
-                  parts=rel.split('/')
-                  if not all(x not in ('','.','..') and not x.startswith('.') and x.lower() not in EXCLUDE for x in parts):raise ValueError('excluded_path')
-                  if parts[-1].rpartition('.')[2].lower() not in ALLOW:raise ValueError('extension')
-                  parent=os.dup(rootfd)
-                  for part in parts[:-1]:
-                      nxt=os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=parent);os.close(parent);parent=nxt
-                  clean_folder(parent)
-                  fd=os.open(parts[-1],os.O_RDONLY|os.O_NOFOLLOW,dir_fd=parent)
-                  a=os.fstat(fd)
-                  if not stat.S_ISREG(a.st_mode) or a.st_size!=r['size']:raise ValueError('size_or_type')
-                  if a.st_dev!=os.fstat(qfd).st_dev:raise ValueError('different_filesystem')
-                  if digest(fd)!=r['sha256']:raise ValueError('hash_mismatch')
-                  z=os.fstat(fd)
-                  if ident(a)!=ident(z) or ident(z)!=ident(os.stat(parts[-1],dir_fd=parent,follow_symlinks=False)):raise ValueError('changed')
-                  clean_folder(parent)
-                  if ident(z)!=ident(os.stat(parts[-1],dir_fd=parent,follow_symlinks=False)):raise ValueError('changed')
-                  target=uuid.uuid4().hex
-                  record('INTENT',r,quarantine=quarantine,hold=target,device=a.st_dev,inode=a.st_ino)
-                  os.rename(parts[-1],target,src_dir_fd=parent,dst_dir_fd=qfd);moved=True
-                  os.fsync(parent);os.fsync(qfd)
-                  hold=os.open(target,os.O_RDONLY|os.O_NOFOLLOW,dir_fd=qfd)
-                  h1=os.fstat(hold)
-                  if same_object(h1)!=same_object(a) or not stat.S_ISREG(h1.st_mode):raise ValueError('renamed_object_changed')
-                  if digest(hold)!=r['sha256']:raise ValueError('quarantine_hash_changed')
-                  h2=os.fstat(hold)
-                  if ident(h1)!=ident(h2) or ident(h2)!=ident(os.stat(target,dir_fd=qfd,follow_symlinks=False)):raise ValueError('quarantine_changed')
-                  record('VERIFIED_QUARANTINE',r,quarantine=quarantine,hold=target)
-                  os.unlink(target,dir_fd=qfd);os.fsync(qfd);moved=False
-                  results['removed']+=1;total+=a.st_size
-                  record('REMOVED',r)
-              except (OSError,ValueError,KeyError,TypeError) as e:
-                  if moved:
-                      results['quarantine_retained']+=1
-                      record('HALT_RETAINED_QUARANTINE',r,quarantine=quarantine,hold=target)
-                      halt=True
-                  else:
-                      results['skipped']+=1
-                      # Avoid revealing file names in terminal or aggregate output.
-                      record('SKIPPED',r,reason=type(e).__name__)
-              finally:
-                  if hold is not None:os.close(hold)
-                  if fd is not None:os.close(fd)
-                  if parent is not None:os.close(parent)
-              if halt:break
-          os.close(qfd)
-          if not halt:
-              os.rmdir(quarantine,dir_fd=rootfd);os.fsync(rootfd)
-          os.close(rootfd);log.close();os.close(lock)
-          print(json.dumps({'removed':results['removed'],'skipped':results['skipped'],'bytes':total,'quarantine_retained':results['quarantine_retained'],'expired':results['expired']}))
-          print('AUDIT_BATCH',batch)
-          if halt:print('STOPPED; protected quarantine retained:',quarantine);sys.exit(2)
-          '''
-          src=src.replace('MANIFEST_SHA',hashlib.sha256(data).hexdigest())
-          compile(src,'retirement-first-apply.py','exec')
-          # Test actual quarantine/rehash/unlink against isolated synthetic fixture only.
-          with tempfile.TemporaryDirectory() as td:
-              root=pathlib.Path(td)/'photo';root.mkdir();w=pathlib.Path(td)/'state';w.mkdir()
-              targets=[]
-              for folder,sibling,good in [('ok',None,True),('meta','Thumbs.db',True),('docs','document.pdf',True),('other','unknown.bin',True),('bad',None,False)]:
-                  d=root/folder;d.mkdir();f=d/'x.jpg';f.write_bytes(b'test')
-                  if sibling:(d/sibling).write_bytes(b'fixture')
-                  targets.append({'scope':'shared-photo','relative_b64':base64.b64encode((folder+'/x.jpg').encode()).decode(),'sha256':hashlib.sha256(b'test' if good else b'xxxx').hexdigest(),'size':4})
-              fixture_data=json.dumps({'verified_at':int(time.time()),'rows':targets}).encode()
-              (w/'retirement-first-fresh.json').write_bytes(fixture_data)
-              fix=src.replace("ROOT='/volume1/photo'","ROOT="+repr(str(root))).replace("W=pathlib.Path('/volume1/homes/Joshan/.immich-recovery-2164')","W=pathlib.Path("+repr(str(w))+")").replace(hashlib.sha256(data).hexdigest(),hashlib.sha256(fixture_data).hexdigest()).replace("if os.geteuid()!=0:raise SystemExit('Run on Synology as root')","pass")
-              run=subprocess.run([sys.executable,'-c',fix,'--apply'],capture_output=True,text=True,check=True)
-              assert json.loads(run.stdout.splitlines()[0])=={'removed':2,'skipped':3,'bytes':8,'quarantine_retained':0,'expired':0}
-              assert sorted(x.parent.name for x in root.rglob('x.jpg'))==['bad','docs','other']
-              assert (root/'meta'/'Thumbs.db').is_file()
-              events=[json.loads(line)['event'] for f in (w/'retirement-audit-2164').glob('*.jsonl') for line in f.read_text().splitlines()]
-              assert events.count('REMOVED')==2 and events.count('VERIFIED_QUARANTINE')==2 and events.count('SKIPPED')==3
-              print('DELETION_FIXTURE_PASSED')
-          out=p/'retirement-first-apply.py.partial';out.write_text(src);out.chmod(0o600)
-          manifest.chmod(0o600);manifest.replace(p/'retirement-first-fresh.json');out.replace(p/'retirement-first-apply.py')
-          print('GUARDED_FIRST_BATCH_STAGED')
-          PY
           ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'python3 -' <<'PY'
           import json,subprocess
           def mid(*a):return json.loads(subprocess.check_output(["midclt","call",*a],stderr=subprocess.PIPE))
-          n="immich-retirement-fresh-2164"
-          if any(x["name"]==n for x in mid("app.query")):
-              for m,a in [("app.stop",[n]),("app.delete",[n,json.dumps({"remove_images":False,"remove_ix_volumes":False,"force_remove_ix_volumes":False})])]:
-                  p=subprocess.run(["midclt","call","-job",m,*a],capture_output=True)
-                  print(m,p.returncode);assert p.returncode==0
-          print("NATIVE_STATE",mid("app.get_instance","immich")["state"])
+          a=mid("app.get_instance","immich");print("NATIVE_STATE",a["state"])
+          c=mid("app.config","immich")
+          # Report mount configuration only, no app credentials.
+          for k,v in c.items():
+              if isinstance(v,dict):
+                  for key,val in v.items():
+                      if isinstance(val,dict) and "host_path_config" in val:
+                          print("HOST_STORAGE",k,key,val.get("host_path_config",{}).get("path"))
           PY
-          curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/ping
-          echo
