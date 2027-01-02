@@ -1,4 +1,4 @@
-name: Start hardened retirement supervisor (#2164)
+name: Verify sustained retirement after retry hardening (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,24 +8,30 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  resume:
+  verify:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 3
+    timeout-minutes: 10
     steps:
       - shell: bash
         run: |
           set -Eeuo pipefail
-          W="$HOME/.local/state/ssd4-recovery"
-          K="$W/retirement-continuous"
-          test -s "$K/recover-unpublished.sh"
-          bash -n "$K/recover-unpublished.sh"
-          bash -n "$K/supervisor.sh"
-          test "$(systemctl show immich-retirement-continuous-2164 -p ActiveState --value)" != active
-          test "$(cat "$K/inflight")" = 5f09037d8a3f7bdd
-          sudo -n systemctl stop immich-retirement-continuous-2164 || true
-          sudo -n systemctl reset-failed immich-retirement-continuous-2164 || true
-          sleep 2
-          sudo -n systemd-run --unit=immich-retirement-continuous-2164 --uid="$(id -u)" --gid="$(id -g)" --setenv=HOME="$HOME" --property=Nice=15 --property=IOSchedulingClass=idle /bin/bash "$K/supervisor.sh"
-          sleep 5
-          python3 "$W/immich-transfer-status.py"
+          K="$HOME/.local/state/ssd4-recovery/retirement-continuous"
+          Q=/mnt/immich-retirement-nfs-v3-2164/Joshan/.immich-recovery-2164/continuous
+          for i in $(seq 1 48); do
+            state=$(systemctl show immich-retirement-continuous-2164 -p ActiveState --value)
+            echo "STATE $state"
+            cat "$K/status"
+            python3 - "$K" "$Q" <<'PY'
+          import pathlib,json,sys,time
+          k,q=map(pathlib.Path,sys.argv[1:]);r=[json.loads(l) for l in (k/'receipts.jsonl').read_text().splitlines() if l]
+          a=json.loads((q/'ready.json').read_text());print('HEARTBEAT_AGE',round(time.time()-a['time']),'RECEIPTS',len(r),'REMOVED',sum(x['removed'] for x in r))
+          PY
+            if test "$state" != active; then break; fi
+            if test "$(wc -l < "$K/receipts.jsonl")" -ge 4; then echo 'TWO_FURTHER_RECEIPTS_VERIFIED'; break; fi
+            sleep 10
+          done
+          python3 "$HOME/.local/state/ssd4-recovery/immich-transfer-status.py"
+          sudo -n journalctl -u immich-retirement-continuous-2164 -n 35 --no-pager | grep -E 'GUARD_|RETRY|PREPUBLICATION|HALTED|FRESH_JOB|PHYSICAL_BACKUP|tested|BATCH COMPLETE|AWAITING|VERIFYING' || true
+          test "$(systemctl show immich-retirement-continuous-2164 -p ActiveState --value)" = active
+          test "$(wc -l < "$K/receipts.jsonl")" -ge 4
           
