@@ -1,4 +1,4 @@
-name: Summarize Immich thumbnail and metadata error causes (#2164)
+name: Prepare fresh bounded retirement batch (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,29 +8,145 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  inspect:
+  verify:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 2
+    timeout-minutes: 15
     steps:
       - shell: bash
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
           W="$HOME/.local/state/ssd4-recovery"
+          curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/ping
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@TowerPC.Tailor 'sudo -n bash -s' <<'TOWER'
+          set -Eeuo pipefail
+          test "$(qm status 101)" = 'status: stopped'
+          D=/dev/disk/by-id/ata-P3-2TB_9P50427000681
+          test "$(blockdev --getro "$D")" = 1
+          test "$(blockdev --getro "$D-part1")" = 1
+          test "$(readlink -f "$(findmnt -n -o SOURCE /mnt/ssd4-backup-ro)")" = "$(readlink -f "$D-part1")"
+          P=/home/joshan/.local/state/ssd4-recovery/new-nfs
+          test "$(findmnt -n -t nfs,nfs4 -o SOURCE -M "$P")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
+          R="$P/.native-migration-2164/restore-helper/retirement-audit-v1/fresh-batch-2"
+          test ! -e "$R"
+          install -d -m 0770 -o 999 -g 568 "$R"
+          TOWER
           ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'python3 -' <<'PY'
-          import json,subprocess,re,collections
-          a=json.loads(subprocess.check_output(['midclt','call','app.query','[["id","=","immich"]]']))[0]
-          c=next(c for c in a['active_workloads']['container_details'] if c.get('service_name')=='server')
-          cid=c.get('id') or c.get('container_id')
-          args={'app_name':'immich','container_id':cid,'tail_lines':10000}
-          try:
-              p=subprocess.run(['midclt','subscribe','-n','10000','-t','18','app.container_log_follow:'+json.dumps(args,separators=(',',':'))],capture_output=True,timeout=25)
-              raw=p.stdout.decode(errors='replace')
-              print('SUBSCRIBE_RETURN',p.returncode,'OUTPUT_BYTES',len(raw))
-          except subprocess.TimeoutExpired as e:
-              raw=(e.stdout or b'').decode(errors='replace');print('SUBSCRIBE_TIMEOUT_WITH_BYTES',len(raw))
-          # Never print actual logs, asset identifiers or paths.
-          lines=raw.splitlines()
-          for name,pat in {'missing_file':r'ENOENT|no such file|file not found','permission_denied':r'EACCES|permission denied','decode_invalid':r'unsupported image|invalid image|invalid data found|corrupt|unable to decode|premature end|bad jpeg','io_error':r'input/output error|\bEIO\b','thumbnail_error':r'thumbnail.*(?:error|fail)|(?:error|fail).*thumbnail','metadata_error':r'metadata.*(?:error|fail)|(?:error|fail).*metadata','ffmpeg_error':r'ffmpeg.*(?:error|fail)|(?:error|fail).*ffmpeg','unsupported':r'unsupported|not supported','timeout':r'timed out|timeout','exiftool_error':r'exiftool.*(?:error|fail)|(?:error|fail).*exiftool','storage_full':r'ENOSPC|no space left','sharp_error':r'sharp.*(?:error|fail)|(?:error|fail).*sharp'}.items():
-              print('MATCHED_LOG_LINES',name,sum(bool(re.search(pat,l,re.I)) for l in lines))
-          print('LOG_LINES',len(lines))
+          import json,subprocess
+          def mid(*a):return json.loads(subprocess.check_output(["midclt","call",*a],stderr=subprocess.PIPE))
+          assert mid("app.get_instance","immich")["state"]=="RUNNING"
+          c=mid("app.config","immich")
+          assert c["postgres"]["data"]["host_path_config"]["path"]=="/mnt/MediaPool4TB/ImmichNativePG2164"
+          n="immich-retirement-next-2164"
+          assert not any(x["name"]==n for x in mid("app.query"))
+          db=r'''
+          set -Eeuo pipefail
+          umask 027
+          export PGHOST=pgvecto PGPORT=5432 PGCONNECT_TIMEOUT=5 PGOPTIONS="-c default_transaction_read_only=on"
+          for u in postgres immich; do
+            export PGUSER="$u"
+            if psql -X -At -d immich -c 'SELECT current_database()' 2>/dev/null | grep -Fx immich >/dev/null; then break; fi
+          done
+          test "$(psql -X -At -d immich -c 'SHOW transaction_read_only')" = on
+          psql -X -v ON_ERROR_STOP=1 -At -0 -d immich -c "SELECT json_build_object('id',a.id,'original',a.\"originalPath\",'type',a.type,'files',json_agg(json_build_object('type',af.type,'path',af.path))) FROM asset a JOIN asset_file af ON a.id=af.\"assetId\" WHERE a.\"deletedAt\" IS NULL AND a.\"originalPath\" LIKE '/import-synology/%' GROUP BY a.id HAVING count(*) FILTER (WHERE af.type::text='thumbnail')>0 AND count(*) FILTER (WHERE af.type::text='preview')>0" >/result/current.partial
+          mv /result/current.partial /result/current.dat
+          sleep 600
+          '''
+          js=r'''
+          const fs=require('fs'),crypto=require('crypto'),cp=require('child_process'),path=require('path');
+          const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+          const statkey=s=>[s.dev,s.ino,s.size,s.mtimeMs,s.ctimeMs].join(':');
+          function safe(p,root){if(typeof p!=='string'||!p.startsWith(root+'/')||path.normalize(p)!==p||fs.realpathSync(p)!==p)throw Error('path');const s=fs.statSync(p);if(!s.isFile()||s.size===0)throw Error('file');return s;}
+          function decode(p){if(cp.spawnSync('ffmpeg',['-nostdin','-v','error','-xerror','-threads','1','-i',p,'-map','0:v:0','-frames:v','1','-f','null','-'],{stdio:'ignore',timeout:20000}).status!==0)throw Error('decode');}
+          function hash(p){const h=crypto.createHash('sha256'),fd=fs.openSync(p,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW);try{const b=Buffer.alloc(1048576);let n;while((n=fs.readSync(fd,b,0,b.length,null))>0)h.update(b.subarray(0,n));}finally{fs.closeSync(fd);}return h.digest('hex');}
+          async function main(){
+            fs.writeFileSync('/result/fresh-status','RUNNING',{mode:0o640});
+            for(let i=0;i<60&&!fs.existsSync('/result/current.dat');i++)await sleep(1000);
+            const current=new Map(fs.readFileSync('/result/current.dat','utf8').split('\0').filter(Boolean).map(x=>{const a=JSON.parse(x);return[a.id,a];}));
+            for(let i=0;i<600&&!fs.existsSync('/result/backup-ok.json');i++)await sleep(1000);
+            const inputs=JSON.parse(fs.readFileSync('/result/backup-ok.json','utf8'));
+            let ok=[],failed=0;
+            for(const r of inputs){try{const a=current.get(r.asset.id);
+              if(!a||a.type!=='IMAGE'||a.original!==r.asset.original)throw Error('inactive');
+              const p=a.original,s=safe(p,'/import-synology');
+              if(s.size!==Number(r.source.size)||hash(p)!==r.source.sha256)throw Error('hash');
+              decode(p);
+              for(const t of ['thumbnail','preview']){const arr=a.files.filter(x=>x.type===t);if(arr.length!==1)throw Error('reference');let q=arr[0].path;if(!q.startsWith('/'))q='/data/'+q;const z=safe(q,'/data/thumbs');decode(q);if(statkey(z)!==statkey(fs.statSync(q)))throw Error('changed');}
+              if(statkey(s)!==statkey(fs.statSync(p)))throw Error('changed');ok.push(r.source);if(ok.length>=100)break;
+            }catch(e){failed++;}}
+            fs.writeFileSync('/result/fresh-verified.json',JSON.stringify({verified_at:Math.floor(Date.now()/1000),rows:ok}),{mode:0o640});
+            fs.writeFileSync('/result/fresh-counts.json',JSON.stringify({tested:inputs.length,passed:ok.length,failed}),{mode:0o640});
+            fs.writeFileSync('/result/fresh-status','COMPLETE',{mode:0o640});
+            await sleep(600000);
+          }
+          main().catch(()=>{fs.writeFileSync('/result/fresh-status','FAILED',{mode:0o640});process.exit(1);});
+          '''
+          root="/mnt/MediaPool4TB/Immich/.native-migration-2164/restore-helper/retirement-audit-v1/fresh-batch-2"
+          common={"pull_policy":"never","cap_drop":["ALL"],"security_opt":["no-new-privileges:true"],"mem_limit":"1g","cpus":1,"restart":"no"}
+          spec={"services":{"audit":{**common,"image":"ghcr.io/immich-app/postgres:18-vectorchord1.5.0@sha256:144a8b17a1ad69b10086b64d5a5a76d360faf40d371f1d9818089329dfa9a122","user":"999:568","entrypoint":["/bin/bash","-c"],"command":[db.replace("$","$$")],"environment":{"PGPASSWORD":c["postgres"]["password"]},"networks":["immich"],"volumes":[root+":/result:rw"]},"decode":{**common,"image":"ghcr.io/immich-app/immich-server:v4.0.1@sha256:f77527b0defb6cb2a031913d654664096258383d80888cae77c15661b9593907","user":"568:568","entrypoint":["node","-e"],"command":[js.replace("$","$$")],"network_mode":"none","volumes":[root+":/result:rw","/mnt/MediaPool4TB/ImmichNativeStage2164/library:/data:ro","/mnt/MediaPool4TB/ImmichNativeStage2164/Shared:/import-synology:ro"]}},"networks":{"immich":{"external":True,"name":"ix-internal-immich-immich-net"}}}
+          p=subprocess.run(["midclt","call","app.create",json.dumps({"app_name":n,"custom_app":True,"custom_compose_config":spec})],capture_output=True,text=True)
+          if p.returncode: print("CREATE_FAILED");raise SystemExit(1)
+          print("FRESH_JOB",p.stdout.strip())
           PY
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@TowerPC.Tailor 'sudo -n bash -s' <<'TOWER'
+          set -Eeuo pipefail
+          P=/home/joshan/.local/state/ssd4-recovery/new-nfs
+          R="$P/.native-migration-2164/restore-helper/retirement-audit-v1/fresh-batch-2"
+          S=/mnt/immich-shared-smb-ro-2164
+          test "$(findmnt -n -t cifs -o SOURCE -M "$S")" = //192.168.0.202/photo
+          findmnt -n -o OPTIONS -M "$S" | grep -Eq '(^|,)ro(,|$)'
+          for i in $(seq 1 60); do test ! -s "$R/current.dat" || break; sleep 2; done
+          test -s "$R/current.dat"
+          python3 - "$R" "$S" <<'PY'
+          import os,json,sys,hashlib,sqlite3,stat,base64,re
+          from pathlib import Path
+          r,src=map(Path,sys.argv[1:])
+          root=Path('/mnt/ssd4-backup-ro')
+          db=sqlite3.connect('file:/var/lib/immich-recovery/ssd4-backup-index/backup-sha256.sqlite?mode=ro',uri=True)
+          matches={}
+          for l in Path('/var/lib/immich-recovery/ssd4-backup-index/shared-nas-matches-2164.jsonl').open():
+              m=json.loads(l)
+              try:rel=base64.b64decode(m['relative_b64'],validate=True).decode('utf-8','strict')
+              except (ValueError,UnicodeError):continue
+              if rel.startswith('/') or any(x in ('','.','..') or x.startswith('.') or x.lower() in {'documents','document','houses','system reports','@eadir','@tmp','@app'} for x in rel.split('/')):continue
+              if m.get('scope')=='shared-photo' and re.fullmatch('[0-9a-f]{64}',m['sha256']):matches[rel]=m
+          allow=set('jpg jpeg png gif bmp webp tif tiff heic heif avif dng cr2 cr3 nef arw raw raf orf rw2 mp4 mov avi mkv m4v mpg mpeg mts m2ts 3gp webm wmv'.split())
+          candidates=[]
+          for x in (r/'current.dat').read_bytes().split(b'\0'):
+              if not x:continue
+              a=json.loads(x)
+              if a['type']!='IMAGE' or not a['original'].startswith('/import-synology/'):continue
+              rel=a['original'][len('/import-synology/'):]
+              if rel not in matches:continue
+              p=src/rel
+              try:
+                  if p.resolve(strict=True)!=p or not p.is_file() or p.stat().st_size!=matches[rel]['size']:continue
+                  if any(not k.is_dir() and (not k.is_file() or k.is_symlink() or (k.name.lower() not in {'thumbs.db','desktop.ini','.ds_store'} and k.suffix[1:].lower() not in allow)) for k in p.parent.iterdir()):continue
+              except OSError:continue
+              candidates.append({'asset':a,'source':matches[rel]})
+          print('LIVE_DB_AND_SOURCE_CANDIDATES',len(candidates))
+          # Bounded batch; avoid large individual files during the first retry.
+          candidates.sort(key=lambda x: x['source']['size'],reverse=True)
+          out=[];seen=set();total=0
+          for x in candidates:
+              h=x['source']['sha256'];n=int(x['source']['size']);rel=x['source']['relative_b64']
+              if rel in seen or n>20*2**20 or total+n>1024*2**20:continue
+              for (raw,) in db.execute("SELECT path FROM files WHERE status='OK' AND size=? AND (sha256=? OR sha256=?)",(n,bytes.fromhex(h),h)):
+                  p=Path(os.fsdecode(raw))
+                  if not p.is_absolute():p=root/p
+                  try:
+                      if not p.is_relative_to(root) or p.resolve(strict=True)!=p:continue
+                      with p.open('rb') as fd:
+                          a=os.fstat(fd.fileno())
+                          if not stat.S_ISREG(a.st_mode) or a.st_size!=n:continue
+                          digest=hashlib.sha256()
+                          for chunk in iter(lambda:fd.read(4*1024*1024),b''):digest.update(chunk)
+                          z=os.fstat(fd.fileno())
+                      if (a.st_dev,a.st_ino,a.st_size,a.st_mtime_ns,a.st_ctime_ns)!=(z.st_dev,z.st_ino,z.st_size,z.st_mtime_ns,z.st_ctime_ns) or digest.hexdigest()!=h:continue
+                      out.append(x);seen.add(rel);total+=n;break
+                  except OSError:continue
+              if len(out)>=100:break
+          assert out
+          p=r/'backup-ok.partial';p.write_text(json.dumps(out));os.chown(p,999,568);os.chmod(p,0o640);p.replace(r/'backup-ok.json')
+          print('PHYSICAL_BACKUP_REHASH_OK',len(out),'BYTES',total)
+          PY
+          TOWER
