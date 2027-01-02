@@ -1,4 +1,4 @@
-name: Inspect live media transfer activity (#2164)
+name: Verify completed homes transfer totals (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -10,54 +10,25 @@ concurrency:
 jobs:
   status:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 2
+    timeout-minutes: 3
     steps:
       - shell: bash
         run: |
           set -eu
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
-          date -Is
-          systemctl --user show immich-synology-homes-v5 -p ActiveState -p SubState -p Result -p MainPID
+          systemctl --user show immich-synology-homes-v5 -p Result -p ExecMainStatus -p ExecMainExitTimestamp
           python3 - <<'PY'
-          import pathlib,re,time,subprocess
+          import pathlib,re,subprocess
           w=pathlib.Path.home()/'.local/state/ssd4-recovery'
-          unit='immich-synology-homes-v5'
-          cg=subprocess.check_output(['systemctl','--user','show',unit,'-p','ControlGroup','--value'],text=True).strip()
-          def sample():
-              out={}
-              if not cg:return out
-              for f in (pathlib.Path('/sys/fs/cgroup')/cg.lstrip('/')).rglob('cgroup.procs'):
-                  for pid in f.read_text().split():
-                      try:
-                          p=pathlib.Path('/proc')/pid
-                          name=(p/'comm').read_text().strip()
-                          args=(p/'cmdline').read_bytes().split(b'\0')
-                          phase='scan' if any(b'media-clean-list' in a for a in args) else 'verify' if name=='rsync' and b'-rcnm' in args else 'copy' if name=='rsync' else name
-                          io=dict(x.split(':',1) for x in (p/'io').read_text().splitlines())
-                          out[pid]=(phase,(p/'wchan').read_text().strip(),int(io['rchar']),int(io['wchar']))
-                      except (OSError,ValueError,KeyError):pass
-              return out
-          a=sample()
-          time.sleep(8)
-          b=sample()
-          for pid,(phase,wait,r,wr) in b.items():
-              old=a.get(pid)
-              print('PROCESS',pid,phase,wait,'read_MiB_s',round((r-old[2])/8/2**20,2) if old else 'new','write_MiB_s',round((wr-old[3])/8/2**20,2) if old else 'new')
-          for p in [w/'homes-resume-native.log',w/'homes-Arpana-clean-files.dat',w/'homes-Arpana-verify.txt']:
-              if not p.exists():continue
-              st=p.stat()
-              print('FILE',p.name,'bytes',st.st_size,'age_seconds',round(time.time()-st.st_mtime))
-              if p.suffix=='.dat':
-                  print('LIST_RECORDS',sum(c.count(b'\0') for c in iter(lambda:fr.read(1048576),b''))) if False else None
-                  with p.open('rb') as fr:print('LIST_RECORDS',sum(c.count(b'\0') for c in iter(lambda:fr.read(1048576),b'')))
-              if p.suffix=='.log':
-                  with p.open('rb') as f:
-                      f.seek(max(0,st.st_size-1048576))
-                      s=f.read().decode(errors='replace')
-                  matches=list(re.finditer(r'([\d,.]+[KMGTP]?)\s+(\d+)%\s+([\d.]+[kKMGT]?B/s)\s+([\d:]+)',s))
-                  for m in matches[-3:]:print('PROGRESS',*m.groups())
-                  for label in ['Total file size','Total transferred file size','Number of regular files transferred','Literal data','Total bytes sent']:
-                      m=re.findall(re.escape(label)+r':\s*([\d,.]+(?:[KMGTP])?)',s)
-                      if m:print(label,m[-1])
+          for p in sorted(w.glob('homes-*')):
+              if p.is_file() and re.fullmatch(r'homes-[A-Za-z]+-(?:clean-files\.dat|verify\.txt|[^/]*\.log)',p.name):
+                  print(p.name,p.stat().st_size)
+                  if p.name.endswith('.dat'):
+                      with p.open('rb') as f:print('ALLOWLIST_COUNT',sum(c.count(b'\0') for c in iter(lambda:f.read(1048576),b'')))
+          s=subprocess.check_output(['journalctl','--user','-u','immich-synology-homes-v5','--no-pager','-o','cat'],text=True,errors='replace')
+          for label in ['Total file size','Total transferred file size','Number of regular files transferred','Literal data','Total bytes sent']:
+              for m in re.findall(re.escape(label)+r':\s*([\d,.]+(?:[KMGTP])?)',s):print(label,m)
+          for m in re.findall(r'([\d,.]+[KMGTP]?)\s+(\d+)%\s+([\d.]+[kKMGT]?B/s)\s+([\d:]+)',s)[-3:]:print('LAST_PROGRESS',*m)
+          print('JOURNAL_LINES',len(s.splitlines()))
+          print('ERROR_LINES',sum(bool(re.search(r'error|failed|denied',l,re.I)) for l in s.splitlines()))
           PY
-          curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/ping
