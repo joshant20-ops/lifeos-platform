@@ -1,4 +1,4 @@
-name: Resume retirement using validated NFSv3 (#2164)
+name: Verify second retirement batch and continuation (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,57 +8,30 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  repair:
+  verify:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 3
+    timeout-minutes: 8
     steps:
       - shell: bash
         run: |
           set -Eeuo pipefail
-          umask 077
-          W="$HOME/.local/state/ssd4-recovery"
-          K="$W/retirement-continuous"
-          Q=/mnt/immich-retirement-nfs-v3-2164
-          test "$(systemctl show immich-retirement-continuous-2164 -p ActiveState --value)" = failed
-          test "$(cat "$K/inflight")" = e82fccde1362892d
-          sudo -n mkdir -p "$Q"
-          test ! "$(findmnt -n -M "$Q" || true)"
-          sudo -n timeout 20 mount -t nfs -o rw,vers=3,nosharecache,actimeo=0,lookupcache=none,proto=tcp 192.168.0.202:/volume1/homes "$Q"
-          python3 - "$Q" "$K" <<'PY'
-          import pathlib,sys,json,base64,time
-          q=pathlib.Path(sys.argv[1])/'Joshan/.immich-recovery-2164/continuous'
-          k=pathlib.Path(sys.argv[2])
-          ready=json.loads((q/'ready.json').read_text());assert ready['state']=='READY' and 0<=time.time()-ready['time']<30
-          assert not (q/'STOP').exists()
-          req=json.loads(base64.b64decode(json.loads((q/'request.json').read_text())['payload']))
-          ack=json.loads((q/'ack.json').read_text())
-          assert req['batch_id']==ack['batch_id']=='ecc32fa981d73251' and ack['state']=='COMPLETE' and ack['quarantine_retained']==0 and ack['expired']==0
-          assert req['batch_id']!=(k/'inflight').read_text().strip()
-          print('INTERRUPTED_BATCH_NEVER_PUBLISHED; old receipt intact; fresh heartbeat',round(time.time()-ready['time']))
-          # Preserve aborted batch marker for audit; no attempted rows changed.
-          (k/'inflight').replace(k/'aborted-e82fccde1362892d')
+          K="$HOME/.local/state/ssd4-recovery/retirement-continuous"
+          Q=/mnt/immich-retirement-nfs-v3-2164/Joshan/.immich-recovery-2164/continuous
+          for i in $(seq 1 36); do
+            state=$(systemctl show immich-retirement-continuous-2164 -p ActiveState --value)
+            echo "STATE $state"
+            cat "$K/status"
+            python3 - "$K" "$Q" <<'PY'
+          import pathlib,json,sys,time
+          k,q=map(pathlib.Path,sys.argv[1:])
+          r=[json.loads(l) for l in (k/'receipts.jsonl').read_text().splitlines() if l]
+          a=json.loads((q/'ready.json').read_text());print('HEARTBEAT_AGE',round(time.time()-a['time']),'RECEIPTS',len(r),'REMOVED',sum(x['removed'] for x in r))
           PY
-          for p in "$K/controller.sh" "$W/immich-transfer-status.py"; do
-            cp -p "$p" "$p.pre-v3-fix"
-            sed 's|/mnt/immich-retirement-nfs-2164|/mnt/immich-retirement-nfs-v3-2164|g' "$p" > "$p.tmp"
-            chmod --reference="$p" "$p.tmp"
-            mv "$p.tmp" "$p"
+            if test "$state" != active; then break; fi
+            if test "$(wc -l < "$K/receipts.jsonl")" -ge 2 && grep -E 'VERIFYING batch|COMPLETE: no more' "$K/status" | grep -v '2bf1b00f9a9dc943'; then echo 'SECOND_RECEIPT_AND_CONTINUATION_VERIFIED'; break; fi
+            sleep 10
           done
-          # Recheck a transient heartbeat delay before refusing to publish a fresh proof.
-          python3 - "$K/controller.sh" <<'PY'
-          from pathlib import Path
-          import sys
-          p=Path(sys.argv[1]);s=p.read_text()
-          old='    ready\n    test ! -e "$Q/STOP" || exit 0'
-          assert old in s
-          s=s.replace(old,'    for i in $(seq 1 6); do if ready; then break; fi; sleep 10; done\n    ready\n    test ! -e "$Q/STOP" || exit 0')
-          p.write_text(s)
-          PY
-          bash -n "$K/controller.sh"
-          python3 -m py_compile "$W/immich-transfer-status.py"
-          sudo -n systemctl reset-failed immich-retirement-continuous-2164
-          sleep 2
-          sudo -n systemd-run --unit=immich-retirement-continuous-2164 --uid="$(id -u)" --gid="$(id -g)" --setenv=HOME="$HOME" --property=Nice=15 --property=IOSchedulingClass=idle /bin/bash "$K/controller.sh"
-          sleep 5
-          python3 "$W/immich-transfer-status.py"
+          python3 "$HOME/.local/state/ssd4-recovery/immich-transfer-status.py"
+          test "$(systemctl show immich-retirement-continuous-2164 -p ActiveState --value)" = active
+          test "$(wc -l < "$K/receipts.jsonl")" -ge 2
           
