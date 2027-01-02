@@ -1,4 +1,4 @@
-name: Correct finished phase and live capacity display (#2164)
+name: Inspect native Immich diagnostics interface (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,30 +8,25 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  monitor:
+  inspect:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 2
     steps:
       - shell: bash
         run: |
           set -euo pipefail
-          export XDG_RUNTIME_DIR=/run/user/$(id -u)
           W="$HOME/.local/state/ssd4-recovery"
-          python3 - "$W" <<'PY'
-          import pathlib,sys
-          w=pathlib.Path(sys.argv[1])
-          s=(w/'immich-transfer-status.py').read_text()
-          old="    print('Job:', 'RUNNING (not finished)'"
-          assert s.count(old)==1
-          s=s.replace(old,"    if state=='exited' and res=='success':phase='VERIFIED';who=''\n"+old)
-          old="['findmnt','-n','-o','SOURCE','-M','/mnt/synology']"
-          assert s.count(old)==1
-          s=s.replace(old,"['findmnt','-n','-t','nfs,nfs4','-o','SOURCE','-M','/mnt/synology']")
-          (w/'immich-transfer-status.next.py').write_text(s)
+          ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'python3 -' <<'PY'
+          import json,subprocess
+          def mid(*a):return json.loads(subprocess.check_output(['midclt','call',*a],stderr=subprocess.PIPE))
+          apps=mid('app.query','[["id","=","immich"]]')
+          for a in apps:
+              print('APP_STATE',a.get('state'))
+              for c in a.get('active_workloads',{}).get('container_details',[]):
+                  print('CONTAINER',c.get('service_name'),c.get('state'))
+          m=mid('core.get_methods')
+          for k,v in m.items():
+              if k.startswith('app.') and ('log' in k or 'container' in k):
+                  print('METHOD',k,json.dumps(v.get('accepts',[]))[:5000])
           PY
-          python3 -m py_compile "$W/immich-transfer-status.next.py"
-          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@192.168.0.201 'sudo -n tee /var/lib/immich-recovery/shared-smb-2164/monitor.next.py >/dev/null' < "$W/immich-transfer-status.next.py"
-          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@192.168.0.201 'sudo -n /usr/bin/python3 -m py_compile /var/lib/immich-recovery/shared-smb-2164/monitor.next.py && sudo -n chmod 700 /var/lib/immich-recovery/shared-smb-2164/monitor.next.py && sudo -n mv /var/lib/immich-recovery/shared-smb-2164/monitor.next.py /var/lib/immich-recovery/shared-smb-2164/monitor.py'
-          chmod 700 "$W/immich-transfer-status.next.py"
-          mv "$W/immich-transfer-status.next.py" "$W/immich-transfer-status.py"
-          python3 "$W/immich-transfer-status.py"
+          curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/ping
