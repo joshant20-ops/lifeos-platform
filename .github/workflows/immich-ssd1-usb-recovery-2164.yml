@@ -1,4 +1,4 @@
-name: Start shared media migration over verified existing SMB (#2164)
+name: Check whether terminal monitor tracks new migration queues (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,76 +8,45 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  start:
+  inspect:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 3
+    timeout-minutes: 2
     steps:
       - shell: bash
         run: |
-          set -euo pipefail
+          set -eu
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
           W="$HOME/.local/state/ssd4-recovery"
-          test "$(systemctl --user show immich-synology-shared-native-2164 -p SubState --value)" = running
-          grep -q '^WAITING_FOR_AUTHORISED_NFS_EXPORT ' "$W/shared-native-phase.txt"
-          ! mountpoint -q /mnt/synology-photo-ro
-          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@192.168.0.201 'sudo -n bash -s' <<'SH'
+          python3 - "$W" <<'PY'
+          import pathlib,sys,re
+          w=pathlib.Path(sys.argv[1])
+          s=(w/'immich-transfer-status.py').read_text()
+          for name in ['immich-synology-homes-refresh-2164','homes-refresh-2164.log','immich-shared-smb-2164','shared-smb-2164','immich-synology-homes-v5']:
+              print('MONITOR_REFERENCES',name,name in s)
+          p=w/'homes-refresh-2164.log'
+          if p.exists():
+              print('HOME_LOG_BYTES',p.stat().st_size)
+              with p.open('rb') as f:
+                  f.seek(max(0,p.stat().st_size-262144))
+                  s=f.read().decode(errors='replace')
+              for m in re.findall(r'HOME_MEDIA_(?:COPY_STARTED|CHECKSUM_VERIFIED|FINISHED|COPY_FAILED|VERIFICATION_FAILED) [^\r\n]+',s)[-8:]:
+                  if '/' not in m:print(m)
+              m=re.findall(r'([\d,.]+[KMGTP]?)\s+(\d+)%\s+([\d.]+[kKMGT]?B/s)\s+([\d:]+)',s)
+              if m:print('LAST_PROGRESS',*m[-1])
+          PY
+          systemctl --user show immich-synology-homes-refresh-2164 -p SubState -p Result -p MainPID
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 joshan@192.168.0.201 'sudo -n bash -s' <<'SH'
           set -eu
-          test "$(qm status 101)" = 'status: stopped'
-          S=/mnt/immich-shared-smb-ro-2164
-          test "$(findmnt -n -t cifs -o SOURCE -M "$S")" = //192.168.0.202/photo
-          findmnt -n -o OPTIONS -M "$S" | grep -Eq '(^|,)ro(,|$)'
-          install -d -m 0700 /var/lib/immich-recovery/shared-smb-2164
-          SH
-          systemctl --user stop immich-synology-shared-native-2164
-          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@192.168.0.201 'sudo -n tee /var/lib/immich-recovery/shared-smb-2164/media-clean-list.py >/dev/null' < "$W/media-clean-list.py"
-          local_hash=$(sha256sum "$W/media-clean-list.py" | cut -d' ' -f1)
-          remote_hash=$(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@192.168.0.201 'sudo -n sha256sum /var/lib/immich-recovery/shared-smb-2164/media-clean-list.py' | cut -d' ' -f1)
-          test "$local_hash" = "$remote_hash"
-          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@192.168.0.201 'sudo -n tee /var/lib/immich-recovery/shared-smb-2164/copy.sh >/dev/null' <<'SH'
-          #!/bin/bash
-          set -Eeuo pipefail
-          umask 077
+          systemctl show immich-shared-smb-2164 -p SubState -p Result -p MainPID
           W=/var/lib/immich-recovery/shared-smb-2164
-          src=/mnt/immich-shared-smb-ro-2164
-          M=/home/joshan/.local/state/ssd4-recovery/new-nfs
-          dst="$M/import-synology/shared-photo"
-          exec >> "$W/copy.log" 2>&1
-          trap 'echo "FAILED_LINE=$LINENO $(date -Is)"' ERR
-          phase() { printf '%s %s\n' "$1" "$(date -Is)" | tee "$W/phase.tmp"; mv "$W/phase.tmp" "$W/phase.txt"; }
-          guard() {
-            test "$(hostname -s)" = TowerPC
-            test "$(findmnt -n -t cifs -o SOURCE -M "$src")" = //192.168.0.202/photo
-            findmnt -n -o OPTIONS -M "$src" | grep -Eq '(^|,)ro(,|$)'
-            test "$(findmnt -n -t nfs,nfs4 -o SOURCE -M "$M")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
-            test -d "$dst"
-            test "$(realpath "$dst")" = "$dst"
-          }
-          guard
-          phase INVENTORY
-          list="$W/clean-files.dat"
-          python3 "$W/media-clean-list.py" "$src" > "$list.tmp"
-          mv "$list.tmp" "$list"
-          test -s "$list"
-          guard
-          opts=(--no-links --no-devices --no-specials --from0 --files-from="$list")
-          phase COPYING
-          rsync -rtm --ignore-existing --partial-dir=.immich-rsync-partial "${opts[@]}" --no-inc-recursive --info=progress2,stats2 --human-readable --bwlimit=20000 "$src/" "$dst/"
-          guard
-          phase CHECKSUM_VERIFICATION
-          rsync -rcnm "${opts[@]}" --out-format='%i' "$src/" "$dst/" > "$W/verify.txt"
-          test ! -s "$W/verify.txt"
-          phase VERIFIED
-          SH
-          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@192.168.0.201 'sudo -n bash -s' <<'SH'
-          set -eu
-          W=/var/lib/immich-recovery/shared-smb-2164
-          chmod 700 "$W/copy.sh"
-          bash -n "$W/copy.sh"
-          python3 -m py_compile "$W/media-clean-list.py"
-          systemd-run --unit=immich-shared-smb-2164 --property=Nice=15 --property=RemainAfterExit=yes "$W/copy.sh"
-          sleep 3
-          systemctl show immich-shared-smb-2164 -p SubState -p MainPID -p Result
           cat "$W/phase.txt"
+          python3 - "$W" <<'PY'
+          import pathlib,sys,re
+          p=pathlib.Path(sys.argv[1])/'copy.log'
+          with p.open('rb') as f:
+              f.seek(max(0,p.stat().st_size-262144))
+              s=f.read().decode(errors='replace')
+          m=re.findall(r'([\d,.]+[KMGTP]?)\s+(\d+)%\s+([\d.]+[kKMGT]?B/s)\s+([\d:]+)',s)
+          if m:print('LAST_PROGRESS',*m[-1])
+          PY
           SH
-          systemctl --user show immich-synology-homes-refresh-2164 -p SubState -p MainPID -p Result
-          curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/ping
