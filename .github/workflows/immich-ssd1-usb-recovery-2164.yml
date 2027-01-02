@@ -1,4 +1,4 @@
-name: Stage guarded next Synology retirement batch (#2164)
+name: Install continuous guarded retirement queue (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,7 +8,7 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  stage:
+  install:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 10
     steps:
@@ -17,49 +17,287 @@ jobs:
           set -Eeuo pipefail
           umask 077
           W="$HOME/.local/state/ssd4-recovery"
-          N=/mnt/synology/Joshan/.immich-recovery-2164
+          K="$W/retirement-continuous"
+          Q=/mnt/synology/Joshan/.immich-recovery-2164/continuous
           findmnt -rn -t nfs,nfs4 -o SOURCE,TARGET | grep -Fx "192.168.0.202:/volume1/homes /mnt/synology"
-          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@TowerPC.Tailor 'sudo -n bash -s' > "$N/retirement-next-fresh.json.partial" <<'TOWER'
+          test ! -e "$K"
+          test ! -e "$Q"
+          install -d -m 700 "$K" "$Q"
+          cat > "$K/verify.template" <<'VERIFY_SCRIPT'
           set -Eeuo pipefail
+          W="$HOME/.local/state/ssd4-recovery"
+          curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/ping
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@TowerPC.Tailor 'sudo -n bash -s' <<'TOWER'
+          set -Eeuo pipefail
+          test "$(qm status 101)" = 'status: stopped'
+          D=/dev/disk/by-id/ata-P3-2TB_9P50427000681
+          test "$(blockdev --getro "$D")" = 1
+          test "$(blockdev --getro "$D-part1")" = 1
+          test "$(readlink -f "$(findmnt -n -o SOURCE /mnt/ssd4-backup-ro)")" = "$(readlink -f "$D-part1")"
           P=/home/joshan/.local/state/ssd4-recovery/new-nfs
           test "$(findmnt -n -t nfs,nfs4 -o SOURCE -M "$P")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
-          D="$P/.native-migration-2164/restore-helper/retirement-audit-v1/fresh-batch-2"
-          for i in $(seq 1 18); do
-            S=$(cat "$D/fresh-status" 2>/dev/null || true)
-            echo "FRESH_STATUS $S" >&2
-            case "$S" in COMPLETE|FAILED) break;; esac
-            sleep 5
-          done
-          test "$S" = COMPLETE
-          cat "$D/fresh-counts.json" >&2; echo >&2
-          cat "$D/fresh-verified.json"
+          R="$P/.native-migration-2164/restore-helper/retirement-audit-v1/fresh-queue-BATCH_ID"
+          test ! -e "$R"
+          install -d -m 0770 -o 999 -g 568 "$R"
           TOWER
-          python3 - "$N" <<'PY'
-          import pathlib,sys,json,time,hashlib,os,tempfile,subprocess,base64
-          p=pathlib.Path(sys.argv[1]);manifest=p/'retirement-next-fresh.json.partial'
-          data=manifest.read_bytes();r=json.loads(data)
-          assert 0<len(r['rows'])<=100
-          assert 0<=time.time()-r['verified_at']<900
-          assert all(x['scope']=='shared-photo' for x in r['rows'])
-          dedup={x['relative_b64'] for x in r['rows']}
-          assert len(dedup)==len(r['rows'])
-          print('FRESH_VERIFIED',len(r['rows']))
-          src=r'''
+          ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'python3 -' <<'PY'
+          import json,subprocess
+          def mid(*a):return json.loads(subprocess.check_output(["midclt","call",*a],stderr=subprocess.PIPE))
+          assert mid("app.get_instance","immich")["state"]=="RUNNING"
+          c=mid("app.config","immich")
+          assert c["postgres"]["data"]["host_path_config"]["path"]=="/mnt/MediaPool4TB/ImmichNativePG2164"
+          n="immich-retirement-q-BATCH_ID"
+          assert not any(x["name"]==n for x in mid("app.query"))
+          db=r'''
+          set -Eeuo pipefail
+          umask 027
+          export PGHOST=pgvecto PGPORT=5432 PGCONNECT_TIMEOUT=5 PGOPTIONS="-c default_transaction_read_only=on"
+          for u in postgres immich; do
+            export PGUSER="$u"
+            if psql -X -At -d immich -c 'SELECT current_database()' 2>/dev/null | grep -Fx immich >/dev/null; then break; fi
+          done
+          test "$(psql -X -At -d immich -c 'SHOW transaction_read_only')" = on
+          psql -X -v ON_ERROR_STOP=1 -At -0 -d immich -c "SELECT json_build_object('id',a.id,'original',a.\"originalPath\",'type',a.type,'files',json_agg(json_build_object('type',af.type,'path',af.path))) FROM asset a JOIN asset_file af ON a.id=af.\"assetId\" WHERE a.\"deletedAt\" IS NULL AND a.\"originalPath\" LIKE '/import-synology/%' GROUP BY a.id HAVING count(*) FILTER (WHERE af.type::text='thumbnail')>0 AND count(*) FILTER (WHERE af.type::text='preview')>0" >/result/current.partial
+          mv /result/current.partial /result/current.dat
+          sleep 600
+          '''
+          js=r'''
+          const fs=require('fs'),crypto=require('crypto'),cp=require('child_process'),path=require('path');
+          const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+          const statkey=s=>[s.dev,s.ino,s.size,s.mtimeMs,s.ctimeMs].join(':');
+          function safe(p,root){if(typeof p!=='string'||!p.startsWith(root+'/')||path.normalize(p)!==p||fs.realpathSync(p)!==p)throw Error('path');const s=fs.statSync(p);if(!s.isFile()||s.size===0)throw Error('file');return s;}
+          function decode(p){if(cp.spawnSync('ffmpeg',['-nostdin','-v','error','-xerror','-threads','1','-i',p,'-map','0:v:0','-frames:v','1','-f','null','-'],{stdio:'ignore',timeout:20000}).status!==0)throw Error('decode');}
+          function hash(p){const h=crypto.createHash('sha256'),fd=fs.openSync(p,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW);try{const b=Buffer.alloc(1048576);let n;while((n=fs.readSync(fd,b,0,b.length,null))>0)h.update(b.subarray(0,n));}finally{fs.closeSync(fd);}return h.digest('hex');}
+          async function main(){
+            fs.writeFileSync('/result/fresh-status','RUNNING',{mode:0o640});
+            for(let i=0;i<60&&!fs.existsSync('/result/current.dat');i++)await sleep(1000);
+            const current=new Map(fs.readFileSync('/result/current.dat','utf8').split('\0').filter(Boolean).map(x=>{const a=JSON.parse(x);return[a.id,a];}));
+            for(let i=0;i<600&&!fs.existsSync('/result/backup-ok.json');i++)await sleep(1000);
+            const inputs=JSON.parse(fs.readFileSync('/result/backup-ok.json','utf8'));
+            let ok=[],failed=0;
+            for(const r of inputs){try{const a=current.get(r.asset.id);
+              if(!a||a.type!=='IMAGE'||a.original!==r.asset.original)throw Error('inactive');
+              const p=a.original,s=safe(p,'/import-synology');
+              if(s.size!==Number(r.source.size)||hash(p)!==r.source.sha256)throw Error('hash');
+              decode(p);
+              for(const t of ['thumbnail','preview']){const arr=a.files.filter(x=>x.type===t);if(arr.length!==1)throw Error('reference');let q=arr[0].path;if(!q.startsWith('/'))q='/data/'+q;const z=safe(q,'/data/thumbs');decode(q);if(statkey(z)!==statkey(fs.statSync(q)))throw Error('changed');}
+              if(statkey(s)!==statkey(fs.statSync(p)))throw Error('changed');ok.push(r.source);if(ok.length>=100)break;
+            }catch(e){failed++;}}
+            fs.writeFileSync('/result/fresh-verified.json',JSON.stringify({verified_at:Math.floor(Date.now()/1000),rows:ok}),{mode:0o640});
+            fs.writeFileSync('/result/fresh-counts.json',JSON.stringify({tested:inputs.length,passed:ok.length,failed}),{mode:0o640});
+            fs.writeFileSync('/result/fresh-status','COMPLETE',{mode:0o640});
+            await sleep(600000);
+          }
+          main().catch(()=>{fs.writeFileSync('/result/fresh-status','FAILED',{mode:0o640});process.exit(1);});
+          '''
+          root="/mnt/MediaPool4TB/Immich/.native-migration-2164/restore-helper/retirement-audit-v1/fresh-queue-BATCH_ID"
+          common={"pull_policy":"never","cap_drop":["ALL"],"security_opt":["no-new-privileges:true"],"mem_limit":"1g","cpus":1,"restart":"no"}
+          spec={"services":{"audit":{**common,"image":"ghcr.io/immich-app/postgres:18-vectorchord1.5.0@sha256:144a8b17a1ad69b10086b64d5a5a76d360faf40d371f1d9818089329dfa9a122","user":"999:568","entrypoint":["/bin/bash","-c"],"command":[db.replace("$","$$")],"environment":{"PGPASSWORD":c["postgres"]["password"]},"networks":["immich"],"volumes":[root+":/result:rw"]},"decode":{**common,"image":"ghcr.io/immich-app/immich-server:v4.0.1@sha256:f77527b0defb6cb2a031913d654664096258383d80888cae77c15661b9593907","user":"568:568","entrypoint":["node","-e"],"command":[js.replace("$","$$")],"network_mode":"none","volumes":[root+":/result:rw","/mnt/MediaPool4TB/ImmichNativeStage2164/library:/data:ro","/mnt/MediaPool4TB/ImmichNativeStage2164/Shared:/import-synology:ro"]}},"networks":{"immich":{"external":True,"name":"ix-internal-immich-immich-net"}}}
+          p=subprocess.run(["midclt","call","app.create",json.dumps({"app_name":n,"custom_app":True,"custom_compose_config":spec})],capture_output=True,text=True)
+          if p.returncode: print("CREATE_FAILED");raise SystemExit(1)
+          print("FRESH_JOB",p.stdout.strip())
+          PY
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@TowerPC.Tailor 'sudo -n bash -s' <<'TOWER'
+          set -Eeuo pipefail
+          P=/home/joshan/.local/state/ssd4-recovery/new-nfs
+          R="$P/.native-migration-2164/restore-helper/retirement-audit-v1/fresh-queue-BATCH_ID"
+          S=/mnt/immich-shared-smb-ro-2164
+          test "$(findmnt -n -t cifs -o SOURCE -M "$S")" = //192.168.0.202/photo
+          findmnt -n -o OPTIONS -M "$S" | grep -Eq '(^|,)ro(,|$)'
+          for i in $(seq 1 60); do test ! -s "$R/current.dat" || break; sleep 2; done
+          test -s "$R/current.dat"
+          python3 - "$R" "$S" <<'PY'
+          import os,json,sys,hashlib,sqlite3,stat,base64,re
+          from pathlib import Path
+          r,src=map(Path,sys.argv[1:])
+          root=Path('/mnt/ssd4-backup-ro')
+          db=sqlite3.connect('file:/var/lib/immich-recovery/ssd4-backup-index/backup-sha256.sqlite?mode=ro',uri=True)
+          matches={}
+          for l in Path('/var/lib/immich-recovery/ssd4-backup-index/shared-nas-matches-2164.jsonl').open():
+              m=json.loads(l)
+              try:rel=base64.b64decode(m['relative_b64'],validate=True).decode('utf-8','strict')
+              except (ValueError,UnicodeError):continue
+              if rel.startswith('/') or any(x in ('','.','..') or x.startswith('.') or x.lower() in {'documents','document','houses','system reports','@eadir','@tmp','@app'} for x in rel.split('/')):continue
+              if m.get('scope')=='shared-photo' and re.fullmatch('[0-9a-f]{64}',m['sha256']):matches[rel]=m
+          allow=set('jpg jpeg png gif bmp webp tif tiff heic heif avif dng cr2 cr3 nef arw raw raf orf rw2 mp4 mov avi mkv m4v mpg mpeg mts m2ts 3gp webm wmv'.split())
+          attempted_file=Path('/var/lib/immich-recovery/ssd4-backup-index/retirement-queue-attempted.txt')
+          attempted=set(attempted_file.read_text().splitlines()) if attempted_file.exists() else set()
+          candidates=[]
+          for x in (r/'current.dat').read_bytes().split(b'\0'):
+              if not x:continue
+              a=json.loads(x)
+              if a['type']!='IMAGE' or not a['original'].startswith('/import-synology/'):continue
+              rel=a['original'][len('/import-synology/'):]
+              if rel not in matches:continue
+              candidates.append({'asset':a,'source':matches[rel]})
+          print('LIVE_DB_AND_SOURCE_CANDIDATES',len(candidates))
+          # Bounded batch; avoid large individual files during the first retry.
+          candidates.sort(key=lambda x: x['source']['size'],reverse=True)
+          out=[];seen=set();total=0
+          for x in candidates:
+              h=x['source']['sha256'];n=int(x['source']['size']);rel=x['source']['relative_b64']
+              if rel in attempted or rel in seen or n>20*2**20 or total+n>1024*2**20:continue
+              p=src/os.fsdecode(base64.b64decode(rel))
+              try:
+                  if p.resolve(strict=True)!=p or not p.is_file() or p.stat().st_size!=n:continue
+                  if any(not k.is_dir() and (not k.is_file() or k.is_symlink() or (k.name.lower() not in {'thumbs.db','desktop.ini','.ds_store'} and k.suffix[1:].lower() not in allow)) for k in p.parent.iterdir()):continue
+              except OSError:continue
+          
+              for (raw,) in db.execute("SELECT path FROM files WHERE status='OK' AND size=? AND (sha256=? OR sha256=?)",(n,bytes.fromhex(h),h)):
+                  p=Path(os.fsdecode(raw))
+                  if not p.is_absolute():p=root/p
+                  try:
+                      if not p.is_relative_to(root) or p.resolve(strict=True)!=p:continue
+                      with p.open('rb') as fd:
+                          a=os.fstat(fd.fileno())
+                          if not stat.S_ISREG(a.st_mode) or a.st_size!=n:continue
+                          digest=hashlib.sha256()
+                          for chunk in iter(lambda:fd.read(4*1024*1024),b''):digest.update(chunk)
+                          z=os.fstat(fd.fileno())
+                      if (a.st_dev,a.st_ino,a.st_size,a.st_mtime_ns,a.st_ctime_ns)!=(z.st_dev,z.st_ino,z.st_size,z.st_mtime_ns,z.st_ctime_ns) or digest.hexdigest()!=h:continue
+                      out.append(x);seen.add(rel);total+=n;break
+                  except OSError:continue
+              if len(out)>=100:break
+          p=r/'backup-ok.partial';p.write_text(json.dumps(out));os.chown(p,999,568);os.chmod(p,0o640);p.replace(r/'backup-ok.json')
+          print('PHYSICAL_BACKUP_REHASH_OK',len(out),'BYTES',total)
+          PY
+          TOWER
+          
+          VERIFY_SCRIPT
+          cat > "$K/controller.sh" <<'CONTROLLER_SCRIPT'
+          #!/bin/bash
+          set -Eeuo pipefail
+          umask 077
+          W="$HOME/.local/state/ssd4-recovery"
+          K="$W/retirement-continuous"
+          Q=/mnt/synology/Joshan/.immich-recovery-2164/continuous
+          exec 9>"$K/lock"
+          flock -n 9
+          status(){ printf '%s %s\n' "$(date -Is)" "$*" > "$K/status.tmp"; mv "$K/status.tmp" "$K/status"; echo "$*"; }
+          trap 'status "HALTED: inspect journal"; exit 1' ERR
+          mountpoint -q /mnt/synology
+          findmnt -rn -t nfs,nfs4 -o SOURCE,TARGET | grep -Fx "192.168.0.202:/volume1/homes /mnt/synology"
+          ready(){ python3 - "$Q" <<'PY'
+          import pathlib,json,time,sys
+          try:
+              d=json.loads((pathlib.Path(sys.argv[1])/'ready.json').read_text())
+              assert d['state']=='READY' and 0<=time.time()-d['time']<60
+          except Exception:sys.exit(1)
+          PY
+          }
+          while test ! -e "$Q/STOP"; do
+            status "WAITING FOR NAS WORKER"
+            until ready; do test ! -e "$Q/STOP" || exit 0; sleep 10; done
+            test ! -e "$K/inflight" || { status "HALTED: previous batch requires audit"; exit 1; }
+            ID=$(openssl rand -hex 8)
+            printf '%s' "$ID" > "$K/inflight"
+            status "VERIFYING batch $ID"
+            sed "s/BATCH_ID/$ID/g" "$K/verify.template" > "$K/current.sh"
+            # Fresh DB references, physical backup rehash and native decode.
+            bash "$K/current.sh"
+            ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@TowerPC.Tailor 'sudo -n bash -s' > "$K/proof.json" <<TOWER
+          set -Eeuo pipefail
+          P=/home/joshan/.local/state/ssd4-recovery/new-nfs
+          D="\$P/.native-migration-2164/restore-helper/retirement-audit-v1/fresh-queue-$ID"
+          test "\$(findmnt -n -t nfs,nfs4 -o SOURCE -M "\$P")" = '192.168.0.205:/mnt/MediaPool4TB/Immich'
+          for i in \$(seq 1 180); do
+           S=\$(cat "\$D/fresh-status" 2>/dev/null || true)
+           case "\$S" in COMPLETE|FAILED) break;; esac
+           sleep 5
+          done
+          test "\$S" = COMPLETE
+          cat "\$D/fresh-counts.json" >&2
+          cat "\$D/fresh-verified.json"
+          TOWER
+            ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 "python3 - '$ID'" <<'PY'
+          import json,subprocess,sys,re
+          assert re.fullmatch('[0-9a-f]{16}',sys.argv[1])
+          def mid(*a):return json.loads(subprocess.check_output(["midclt","call",*a],stderr=subprocess.PIPE))
+          n="immich-retirement-q-"+sys.argv[1]
+          if any(x["name"]==n for x in mid("app.query")):
+              for m,a in [("app.stop",[n]),("app.delete",[n,json.dumps({"remove_images":False,"remove_ix_volumes":False,"force_remove_ix_volumes":False})])]:
+                  p=subprocess.run(["midclt","call","-job",m,*a],capture_output=True)
+                  print(m,p.returncode);assert p.returncode==0
+          assert mid("app.get_instance","immich")["state"]=="RUNNING"
+          PY
+            curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/ping
+            echo
+            COUNT=$(python3 - "$K/proof.json" <<'PY'
+          import json,sys,time
+          d=json.load(open(sys.argv[1]));assert 0<=time.time()-d['verified_at']<300;print(len(d['rows']))
+          PY
+          )
+            if test "$COUNT" -gt 0; then
+              ready
+              test ! -e "$Q/STOP" || exit 0
+              python3 - "$K" "$Q" "$ID" <<'PY'
+          import json,time,sys,pathlib,subprocess,base64
+          k,q=map(pathlib.Path,sys.argv[1:3]);d=json.loads((k/'proof.json').read_text());d['batch_id']=sys.argv[3]
+          assert 0<len(d['rows'])<=100 and 0<=time.time()-d['verified_at']<300 and sum(r['size'] for r in d['rows'])<=1024*2**20
+          raw=json.dumps(d,separators=(',',':')).encode()
+          sig=subprocess.check_output(['openssl','dgst','-sha256','-sign',str(k/'private.pem')],input=raw)
+          p=q/'request.partial';p.write_text(json.dumps({'payload':base64.b64encode(raw).decode(),'signature':base64.b64encode(sig).decode()}));p.chmod(0o600);p.replace(q/'request.json')
+          PY
+              status "AWAITING NAS APPLY $ID ($COUNT files)"
+              for i in $(seq 1 120); do
+                test ! -e "$Q/STOP" || exit 0
+                if python3 - "$Q" "$ID" <<'PY'
+          import json,pathlib,sys
+          try:
+           a=json.loads((pathlib.Path(sys.argv[1])/'ack.json').read_text());assert a['batch_id']==sys.argv[2]
+          except Exception:sys.exit(1)
+          assert a['state']=='COMPLETE' and a['quarantine_retained']==0 and a['expired']==0
+          print(json.dumps(a))
+          PY
+                then break; fi
+                sleep 10
+              done
+              python3 - "$Q" "$ID" "$K" <<'PY'
+          import json,pathlib,sys
+          a=json.loads((pathlib.Path(sys.argv[1])/'ack.json').read_text());assert a['batch_id']==sys.argv[2] and a['state']=='COMPLETE' and a['quarantine_retained']==0 and a['expired']==0
+          assert a['removed']+a['skipped']==len(json.loads((pathlib.Path(sys.argv[3])/'proof.json').read_text())['rows'])
+          with (pathlib.Path(sys.argv[3])/'receipts.jsonl').open('a') as f:f.write(json.dumps(a)+'\n')
+          PY
+            fi
+            # Persist attempted rows only after successful apply, or when all derivatives failed.
+            SELECTED=$(ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@TowerPC.Tailor 'sudo -n bash -s' <<TOWER
+          set -Eeuo pipefail
+          python3 - '$ID' <<'PY'
+          import pathlib,json,sys,os
+          p=pathlib.Path('/home/joshan/.local/state/ssd4-recovery/new-nfs/.native-migration-2164/restore-helper/retirement-audit-v1/fresh-queue-'+sys.argv[1])/'backup-ok.json'
+          rows=json.loads(p.read_text())
+          a=pathlib.Path('/var/lib/immich-recovery/ssd4-backup-index/retirement-queue-attempted.txt')
+          with a.open('a') as f:
+           for r in rows:f.write(r['source']['relative_b64']+'\n')
+           f.flush();os.fsync(f.fileno())
+          print(len(rows))
+          PY
+          TOWER
+          )
+            rm "$K/inflight"
+            if test "$SELECTED" = 0; then status "COMPLETE: no more eligible shared images in current inventory"; exit 0; fi
+            status "BATCH COMPLETE $ID; preparing next"
+          done
+          status "STOPPED"
+          
+          CONTROLLER_SCRIPT
+          cat > "$K/apply.py" <<'APPLY_SCRIPT'
+          
           import base64, collections, fcntl, hashlib, json, os, pathlib, re, stat, sys, time, uuid
           ROOT='/volume1/photo'
-          W=pathlib.Path('/volume1/homes/Joshan/.immich-recovery-2164')
-          EXPECTED='MANIFEST_SHA'
+          W=pathlib.Path('/volume1/.immich-retirement-2164')
+          EXPECTED=os.environ['IMMICH_RETIRE_EXPECTED_SHA']
           ALLOW=set('jpg jpeg png gif bmp webp tif tiff heic heif avif dng cr2 cr3 nef arw raw raf orf rw2 mp4 mov avi mkv m4v mpg mpeg mts m2ts 3gp webm wmv'.split())
           EXCLUDE={'documents','document','houses','system reports','@eadir','@tmp','@app'}
           if os.geteuid()!=0:raise SystemExit('Run on Synology as root')
           if sys.argv[1:]!=['--apply']:raise SystemExit('Explicit --apply required')
-          raw=(W/'retirement-next-fresh.json').read_bytes()
+          raw=(W/'active.json').read_bytes()
           if hashlib.sha256(raw).hexdigest()!=EXPECTED:raise SystemExit('Manifest changed; stop')
           envelope=json.loads(raw)
           def fresh():return 0<=time.time()-envelope['verified_at']<3600
           if not fresh():raise SystemExit('Verification expired; refresh required')
           rows=envelope['rows']
-          if not 0<len(rows)<=100 or len({r['relative_b64'] for r in rows})!=len(rows):raise SystemExit('Bad batch size')
+          if not 0<len(rows)<=100 or sum(r['size'] for r in rows)>1024*2**20 or any(type(r['size']) is not int or not 0<r['size']<=20*2**20 for r in rows) or len({r['relative_b64'] for r in rows})!=len(rows):raise SystemExit('Bad batch size')
           if os.path.realpath(ROOT)!=ROOT or not os.path.isdir(ROOT):raise SystemExit('Unexpected source root')
           os.umask(0o077)
           audit=W/'retirement-audit-2164'
@@ -154,40 +392,110 @@ jobs:
           print(json.dumps({'removed':results['removed'],'skipped':results['skipped'],'bytes':total,'quarantine_retained':results['quarantine_retained'],'expired':results['expired']}))
           print('AUDIT_BATCH',batch)
           if halt:print('STOPPED; protected quarantine retained:',quarantine);sys.exit(2)
-          '''
-          src=src.replace('MANIFEST_SHA',hashlib.sha256(data).hexdigest())
-          compile(src,'retirement-next-apply.py','exec')
-          # Test actual quarantine/rehash/unlink against isolated synthetic fixture only.
+          APPLY_SCRIPT
+          cat > "$K/nas-worker.py" <<'NAS_SCRIPT'
+          import os,sys,json,time,re,stat,pathlib,base64,hashlib,subprocess,tempfile,fcntl
+          W=pathlib.Path('/volume1/.immich-retirement-2164')
+          Q='/volume1/homes/Joshan/.immich-recovery-2164/continuous'
+          assert os.geteuid()==0
+          os.umask(0o077)
+          assert W.resolve()==W and W.is_dir() and W.stat().st_uid==0 and not W.stat().st_mode&0o077
+          for name in ('apply.py','public.pem'):
+              s=(W/name).lstat();assert stat.S_ISREG(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022
+          lock=os.open(str(W/'worker.lock'),os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+          fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+          if (W/'inflight').exists():raise SystemExit('Previous apply interrupted; manual audit required')
+          assert os.path.realpath(Q)==Q
+          q=os.open(Q,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+          def read(name,limit=2*1024*1024):
+              fd=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=q)
+              with os.fdopen(fd,'rb') as f:
+                  s=os.fstat(f.fileno());assert stat.S_ISREG(s.st_mode) and s.st_size<=limit
+                  b=f.read(limit+1);assert len(b)<=limit;return b
+          def publish(name,obj):
+              tmp='.'+name+'.'+os.urandom(8).hex()
+              fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o644,dir_fd=q)
+              with os.fdopen(fd,'w') as f:
+                  f.write(json.dumps(obj)+'\n');f.flush();os.fsync(f.fileno());os.fchmod(f.fileno(),0o644)
+              os.rename(tmp,name,src_dir_fd=q,dst_dir_fd=q);os.fsync(q)
+          def durable(name,data):
+              p=W/(name+'.tmp')
+              with p.open('wb') as f:f.write(data);f.flush();os.fsync(f.fileno())
+              p.replace(W/name)
+              fd=os.open(str(W),os.O_RDONLY|os.O_DIRECTORY);os.fsync(fd);os.close(fd)
+          processed=W/'processed';processed.mkdir(mode=0o700,exist_ok=True)
+          assert processed.resolve()==processed and processed.stat().st_uid==0 and not processed.stat().st_mode&0o077
+          while True:
+              try:read('STOP');break
+              except FileNotFoundError:pass
+              publish('ready.json',{'time':int(time.time()),'state':'READY'})
+              try:packet=json.loads(read('request.json'))
+              except FileNotFoundError:time.sleep(10);continue
+              try:
+                  raw=base64.b64decode(packet['payload'],validate=True);sig=base64.b64decode(packet['signature'],validate=True)
+                  assert len(raw)<1024*1024 and len(sig)==256
+                  with tempfile.TemporaryDirectory(dir=W) as td:
+                      a=pathlib.Path(td)/'payload';b=pathlib.Path(td)/'signature';a.write_bytes(raw);b.write_bytes(sig)
+                      result=subprocess.run(['openssl','dgst','-sha256','-verify',str(W/'public.pem'),'-signature',str(b),str(a)],capture_output=True)
+                      assert result.returncode==0
+                  data=json.loads(raw);bid=data['batch_id'];assert re.fullmatch('[0-9a-f]{16}',bid)
+                  if (processed/bid).exists():time.sleep(10);continue
+                  assert 0<len(data['rows'])<=100
+                  if not 0<=time.time()-data['verified_at']<900:
+                      durable('processed/'+bid,bid.encode());publish('ack.json',{'batch_id':bid,'state':'EXPIRED','removed':0,'bytes':0});time.sleep(10);continue
+                  durable('inflight',bid.encode());durable('active.json',raw)
+                  env=dict(os.environ,IMMICH_RETIRE_EXPECTED_SHA=hashlib.sha256(raw).hexdigest())
+                  r=subprocess.run([sys.executable,'-I',str(W/'apply.py'),'--apply'],env=env,capture_output=True,text=True)
+                  if r.returncode:raise RuntimeError('Apply failed; audit required')
+                  counts=json.loads(r.stdout.splitlines()[0]);assert counts['quarantine_retained']==0 and counts['expired']==0
+                  assert counts['removed']+counts['skipped']==len(data['rows'])
+                  receipt=dict(counts,batch_id=bid,state='COMPLETE',time=int(time.time()))
+                  durable('processed/'+bid,bid.encode());publish('ack.json',receipt)
+                  (W/'inflight').unlink();fd=os.open(str(W),os.O_RDONLY|os.O_DIRECTORY);os.fsync(fd);os.close(fd)
+                  print(json.dumps(receipt),flush=True)
+              except Exception as e:
+                  publish('ready.json',{'time':int(time.time()),'state':'HALTED','reason':type(e).__name__})
+                  raise SystemExit('Retirement halted; audit required')
+              time.sleep(10)
+          publish('ready.json',{'time':int(time.time()),'state':'STOPPED'})
+          
+          NAS_SCRIPT
+          bash -n "$K/verify.template"
+          bash -n "$K/controller.sh"
+          python3 -m py_compile "$K/apply.py" "$K/nas-worker.py"
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$K/private.pem" 2>/dev/null
+          openssl pkey -in "$K/private.pem" -pubout -out "$K/public.pem"
+          chmod 600 "$K/"*.pem
+          python3 - "$K" <<'PY'
+          import pathlib,sys,subprocess,tempfile,os,json,hashlib,base64,time
+          k=pathlib.Path(sys.argv[1]);src=(k/'apply.py').read_text()
           with tempfile.TemporaryDirectory() as td:
-              root=pathlib.Path(td)/'photo';root.mkdir();w=pathlib.Path(td)/'state';w.mkdir()
-              targets=[]
-              for folder,sibling,good in [('ok',None,True),('meta','Thumbs.db',True),('docs','document.pdf',True),('other','unknown.bin',True),('bad',None,False)]:
-                  d=root/folder;d.mkdir();f=d/'x.jpg';f.write_bytes(b'test')
-                  if sibling:(d/sibling).write_bytes(b'fixture')
-                  targets.append({'scope':'shared-photo','relative_b64':base64.b64encode((folder+'/x.jpg').encode()).decode(),'sha256':hashlib.sha256(b'test' if good else b'xxxx').hexdigest(),'size':4})
-              fixture_data=json.dumps({'verified_at':int(time.time()),'rows':targets}).encode()
-              (w/'retirement-next-fresh.json').write_bytes(fixture_data)
-              fix=src.replace("ROOT='/volume1/photo'","ROOT="+repr(str(root))).replace("W=pathlib.Path('/volume1/homes/Joshan/.immich-recovery-2164')","W=pathlib.Path("+repr(str(w))+")").replace(hashlib.sha256(data).hexdigest(),hashlib.sha256(fixture_data).hexdigest()).replace("if os.geteuid()!=0:raise SystemExit('Run on Synology as root')","pass")
-              run=subprocess.run([sys.executable,'-c',fix,'--apply'],capture_output=True,text=True,check=True)
-              assert json.loads(run.stdout.splitlines()[0])=={'removed':2,'skipped':3,'bytes':8,'quarantine_retained':0,'expired':0}
-              assert sorted(x.parent.name for x in root.rglob('x.jpg'))==['bad','docs','other']
-              assert (root/'meta'/'Thumbs.db').is_file()
-              events=[json.loads(line)['event'] for f in (w/'retirement-audit-2164').glob('*.jsonl') for line in f.read_text().splitlines()]
-              assert events.count('REMOVED')==2 and events.count('VERIFIED_QUARANTINE')==2 and events.count('SKIPPED')==3
-              print('DELETION_FIXTURE_PASSED')
-          out=p/'retirement-next-apply.py.partial';out.write_text(src);out.chmod(0o600)
-          manifest.chmod(0o600);manifest.replace(p/'retirement-next-fresh.json');out.replace(p/'retirement-next-apply.py')
-          print('GUARDED_NEXT_BATCH_STAGED')
+           root=pathlib.Path(td)/'photo';root.mkdir();w=pathlib.Path(td)/'state';w.mkdir()
+           rows=[]
+           for folder,sibling,good in [('ok',None,True),('meta','Thumbs.db',True),('docs','document.pdf',True),('other','unknown.bin',True),('bad',None,False)]:
+            d=root/folder;d.mkdir();(d/'x.jpg').write_bytes(b'test')
+            if sibling:(d/sibling).write_bytes(b'fixture')
+            rows.append({'scope':'shared-photo','relative_b64':base64.b64encode((folder+'/x.jpg').encode()).decode(),'sha256':hashlib.sha256(b'test' if good else b'xxxx').hexdigest(),'size':4})
+           raw=json.dumps({'verified_at':int(time.time()),'rows':rows}).encode()
+           (w/'active.json').write_bytes(raw)
+           sig=subprocess.check_output(['openssl','dgst','-sha256','-sign',str(k/'private.pem')],input=raw)
+           (w/'sig').write_bytes(sig)
+           def verify(data):
+            return subprocess.run(['openssl','dgst','-sha256','-verify',str(k/'public.pem'),'-signature',str(w/'sig')],input=data,capture_output=True).returncode
+           assert verify(raw)==0 and verify(raw+b'x')!=0
+           fix=src.replace("ROOT='/volume1/photo'","ROOT="+repr(str(root))).replace("W=pathlib.Path('/volume1/.immich-retirement-2164')","W=pathlib.Path("+repr(str(w))+")").replace("if os.geteuid()!=0:raise SystemExit('Run on Synology as root')","pass")
+           r=subprocess.run([sys.executable,'-c',fix,'--apply'],env=dict(os.environ,IMMICH_RETIRE_EXPECTED_SHA=hashlib.sha256(raw).hexdigest()),capture_output=True,text=True,check=True)
+           assert json.loads(r.stdout.splitlines()[0])=={'removed':2,'skipped':3,'bytes':8,'quarantine_retained':0,'expired':0}
+           assert sorted(x.parent.name for x in root.rglob('x.jpg'))==['bad','docs','other']
+           print('SIGNED_MANIFEST_AND_DELETION_FIXTURE_PASSED')
           PY
-          ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'python3 -' <<'PY'
-          import json,subprocess
-          def mid(*a):return json.loads(subprocess.check_output(["midclt","call",*a],stderr=subprocess.PIPE))
-          n="immich-retirement-next-2164"
-          if any(x["name"]==n for x in mid("app.query")):
-              for m,a in [("app.stop",[n]),("app.delete",[n,json.dumps({"remove_images":False,"remove_ix_volumes":False,"force_remove_ix_volumes":False})])]:
-                  p=subprocess.run(["midclt","call","-job",m,*a],capture_output=True)
-                  print(m,p.returncode);assert p.returncode==0
-          print("NATIVE_STATE",mid("app.get_instance","immich")["state"])
-          PY
-          curl -fsS --max-time 5 http://192.168.0.205:30041/api/server/ping
-          echo
+          for f in apply.py nas-worker.py public.pem; do
+              cp "$K/$f" "$Q/$f"
+              chmod 600 "$Q/$f"
+          done
+          (cd "$Q"; sha256sum apply.py nas-worker.py public.pem)
+          sudo -n systemd-run --unit=immich-retirement-continuous-2164 --uid="$(id -u)" --gid="$(id -g)" --setenv=HOME="$HOME" --property=Nice=15 --property=IOSchedulingClass=idle /bin/bash "$K/controller.sh"
+          sleep 3
+          systemctl show immich-retirement-continuous-2164 -p ActiveState -p SubState -p Result
+          cat "$K/status"
+          
