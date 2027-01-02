@@ -1,4 +1,4 @@
-name: Verify second retirement batch and continuation (#2164)
+name: Diagnose third retirement halt (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,30 +8,26 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  verify:
+  diagnose:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 8
+    timeout-minutes: 3
     steps:
       - shell: bash
         run: |
           set -Eeuo pipefail
-          K="$HOME/.local/state/ssd4-recovery/retirement-continuous"
+          W="$HOME/.local/state/ssd4-recovery"
+          K="$W/retirement-continuous"
           Q=/mnt/immich-retirement-nfs-v3-2164/Joshan/.immich-recovery-2164/continuous
-          for i in $(seq 1 36); do
-            state=$(systemctl show immich-retirement-continuous-2164 -p ActiveState --value)
-            echo "STATE $state"
-            cat "$K/status"
-            python3 - "$K" "$Q" <<'PY'
-          import pathlib,json,sys,time
+          python3 "$W/immich-transfer-status.py"
+          echo '=== RECENT CONTROLLER JOURNAL ==='
+          # Only aggregate/status and error categories; do not print file paths.
+          sudo -n journalctl -u immich-retirement-continuous-2164 -n 35 --no-pager | grep -E 'WAITING|VERIFYING|AWAITING|HALTED|COMPLETE|PHYSICAL_BACKUP|FRESH_JOB|CANDIDATES|tested|Traceback|Error|app.stop|app.delete|failed|Failure|assert|code=|status=|pong|Connection|CREATE_FAILED|Permission denied|No such file' || true
+          python3 - "$K" "$Q" <<'PY'
+          import pathlib,sys,json,base64,time
           k,q=map(pathlib.Path,sys.argv[1:])
-          r=[json.loads(l) for l in (k/'receipts.jsonl').read_text().splitlines() if l]
-          a=json.loads((q/'ready.json').read_text());print('HEARTBEAT_AGE',round(time.time()-a['time']),'RECEIPTS',len(r),'REMOVED',sum(x['removed'] for x in r))
+          print('PI_INFLIGHT', (k/'inflight').read_text().strip() if (k/'inflight').exists() else 'none')
+          for n in ['ready.json','ack.json']:
+           d=json.loads((q/n).read_text());print(n,{k:v for k,v in d.items() if k in ('state','batch_id','time','removed','skipped','bytes','quarantine_retained','expired','reason')})
+          d=json.loads(base64.b64decode(json.loads((q/'request.json').read_text())['payload']));print('REQUEST_ID',d['batch_id'])
           PY
-            if test "$state" != active; then break; fi
-            if test "$(wc -l < "$K/receipts.jsonl")" -ge 2 && grep -E 'VERIFYING batch|COMPLETE: no more' "$K/status" | grep -v '2bf1b00f9a9dc943'; then echo 'SECOND_RECEIPT_AND_CONTINUATION_VERIFIED'; break; fi
-            sleep 10
-          done
-          python3 "$HOME/.local/state/ssd4-recovery/immich-transfer-status.py"
-          test "$(systemctl show immich-retirement-continuous-2164 -p ActiveState --value)" = active
-          test "$(wc -l < "$K/receipts.jsonl")" -ge 2
           
