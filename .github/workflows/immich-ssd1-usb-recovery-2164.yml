@@ -1,4 +1,4 @@
-name: Diagnose third retirement halt (#2164)
+name: Inspect third batch guard conditions (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,7 +8,7 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  diagnose:
+  inspect:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
@@ -16,18 +16,26 @@ jobs:
         run: |
           set -Eeuo pipefail
           W="$HOME/.local/state/ssd4-recovery"
-          K="$W/retirement-continuous"
-          Q=/mnt/immich-retirement-nfs-v3-2164/Joshan/.immich-recovery-2164/continuous
-          python3 "$W/immich-transfer-status.py"
-          echo '=== RECENT CONTROLLER JOURNAL ==='
-          # Only aggregate/status and error categories; do not print file paths.
-          sudo -n journalctl -u immich-retirement-continuous-2164 -n 35 --no-pager | grep -E 'WAITING|VERIFYING|AWAITING|HALTED|COMPLETE|PHYSICAL_BACKUP|FRESH_JOB|CANDIDATES|tested|Traceback|Error|app.stop|app.delete|failed|Failure|assert|code=|status=|pong|Connection|CREATE_FAILED|Permission denied|No such file' || true
-          python3 - "$K" "$Q" <<'PY'
-          import pathlib,sys,json,base64,time
-          k,q=map(pathlib.Path,sys.argv[1:])
-          print('PI_INFLIGHT', (k/'inflight').read_text().strip() if (k/'inflight').exists() else 'none')
-          for n in ['ready.json','ack.json']:
-           d=json.loads((q/n).read_text());print(n,{k:v for k,v in d.items() if k in ('state','batch_id','time','removed','skipped','bytes','quarantine_retained','expired','reason')})
-          d=json.loads(base64.b64decode(json.loads((q/'request.json').read_text())['payload']));print('REQUEST_ID',d['batch_id'])
+          echo '=== TOWER GUARDS ==='
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 joshan@TowerPC.Tailor 'sudo -n bash -s' <<'TOWER'
+          set -u
+          D=/dev/disk/by-id/ata-P3-2TB_9P50427000681
+          P=/home/joshan/.local/state/ssd4-recovery/new-nfs
+          R="$P/.native-migration-2164/restore-helper/retirement-audit-v1/fresh-queue-5399f1a3b64c4547"
+          echo "VM101 $(qm status 101 2>/dev/null)"
+          echo "SSD4 disk RO $(blockdev --getro "$D" 2>/dev/null || echo unavailable)"
+          echo "SSD4 partition RO $(blockdev --getro "$D-part1" 2>/dev/null || echo unavailable)"
+          echo "SSD4_MOUNT $(findmnt -n -o SOURCE,OPTIONS -M /mnt/ssd4-backup-ro || true)"
+          echo "SSD4_MOUNT_MATCH $(test "$(readlink -f "$(findmnt -n -o SOURCE /mnt/ssd4-backup-ro)")" = "$(readlink -f "$D-part1")" && echo yes || echo no)"
+          echo "TRUE_NAS_MOUNT $(findmnt -n -t nfs,nfs4 -o SOURCE -M "$P" || true)"
+          echo "BATCH_DIR_EXISTS $(test -e "$R" && echo yes || echo no)"
+          df -h "$P"
+          TOWER
+          echo '=== TRUENAS HELPER ==='
+          ssh -T -i "$W/truenas-immich-recovery" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$W/truenas-known-hosts" -o ConnectTimeout=8 truenas_admin@192.168.0.205 'python3 -' <<'PY'
+          import json,subprocess
+          def mid(*a):return json.loads(subprocess.check_output(["midclt","call",*a],stderr=subprocess.PIPE))
+          print("NATIVE",mid("app.get_instance","immich")["state"])
+          print("HELPER",[(x["name"],x["state"]) for x in mid("app.query") if x["name"]=="immich-retirement-q-5399f1a3b64c4547"])
           PY
           
