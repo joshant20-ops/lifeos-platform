@@ -1,4 +1,4 @@
-name: Test independent uncached NFS heartbeat (#2164)
+name: Repair retirement heartbeat cache in isolated mount (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,31 +8,55 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  test:
+  repair:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
       - shell: bash
         run: |
           set -Eeuo pipefail
-          echo '=== CURRENT NFS ==='
-          findmnt -n -o SOURCE,FSTYPE,OPTIONS -M /mnt/synology
-          Q=/mnt/immich-retirement-nfs-test-2164
+          umask 077
+          W="$HOME/.local/state/ssd4-recovery"
+          K="$W/retirement-continuous"
+          Q=/mnt/immich-retirement-nfs-2164
+          test ! -e "$K/inflight"
+          test "$(systemctl show immich-retirement-continuous-2164 -p ActiveState --value)" = active
+          grep -F 'WAITING FOR NAS WORKER' "$K/status"
           sudo -n mkdir -p "$Q"
           test ! "$(findmnt -n -M "$Q" || true)"
-          V=$(findmnt -n -o OPTIONS -M /mnt/synology | tr ',' '\n' | sed -n 's/^vers=//p')
-          test -n "$V"
-          sudo -n timeout 25 mount -t nfs -o "ro,vers=$V,nosharecache,actimeo=0,lookupcache=none" 192.168.0.202:/volume1/homes "$Q"
-          trap 'sudo -n umount "$Q"' EXIT
+          sudo -n timeout 25 mount -t nfs -o rw,vers=4.0,nosharecache,actimeo=0,lookupcache=none 192.168.0.202:/volume1/homes "$Q"
           findmnt -n -o SOURCE,FSTYPE,OPTIONS -M "$Q"
           python3 - "$Q" <<'PY'
-          import pathlib,sys,time,json
-          rel='Joshan/.immich-recovery-2164/continuous/ready.json'
-          for _ in range(2):
-           for name,root in [('CURRENT','/mnt/synology'),('UNCACHED',sys.argv[1])]:
-            p=pathlib.Path(root)/rel
-            d=json.loads(p.read_text())
-            print(name,d['state'],'age',round(time.time()-d['time']),'inode',p.stat().st_ino)
-           time.sleep(12)
+          import pathlib,sys,json,time
+          q=pathlib.Path(sys.argv[1])/'Joshan/.immich-recovery-2164/continuous'
+          a=json.loads((q/'ready.json').read_text())
+          assert a['state']=='READY' and 0<=time.time()-a['time']<60
+          r=json.loads((q/'ack.json').read_text())
+          assert r['state']=='COMPLETE' and r['quarantine_retained']==0 and r['expired']==0
+          assert not (q/'STOP').exists()
+          print('FRESH_HEARTBEAT',round(time.time()-a['time']),'seconds, prior receipt confirmed')
           PY
+          test ! -e "$K/inflight"
+          sudo -n systemctl stop immich-retirement-continuous-2164
+          test ! -e "$K/inflight"
+          for p in "$K/controller.sh" "$W/immich-transfer-status.py"; do
+            cp -p "$p" "$p.pre-nfs-cache-fix"
+            sed 's|/mnt/synology/Joshan/.immich-recovery-2164/continuous|/mnt/immich-retirement-nfs-2164/Joshan/.immich-recovery-2164/continuous|g' "$p" > "$p.tmp"
+            chmod --reference="$p" "$p.tmp"
+            mv "$p.tmp" "$p"
+          done
+          # Lock queue to the independently mounted NFS export, not a local directory.
+          python3 - "$K/controller.sh" <<'PY'
+          from pathlib import Path
+          import sys
+          p=Path(sys.argv[1]);s=p.read_text();old='mountpoint -q /mnt/synology'
+          assert old in s
+          s=s.replace(old,old+'\nmountpoint -q /mnt/immich-retirement-nfs-2164\ntest "$(findmnt -n -t nfs,nfs4 -o SOURCE -M /mnt/immich-retirement-nfs-2164)" = "192.168.0.202:/volume1/homes"')
+          p.write_text(s)
+          PY
+          bash -n "$K/controller.sh"
+          python3 -m py_compile "$W/immich-transfer-status.py"
+          sudo -n systemd-run --unit=immich-retirement-continuous-2164 --uid="$(id -u)" --gid="$(id -g)" --setenv=HOME="$HOME" --property=Nice=15 --property=IOSchedulingClass=idle /bin/bash "$K/controller.sh"
+          sleep 5
+          python3 "$W/immich-transfer-status.py"
           
