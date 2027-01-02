@@ -1,4 +1,4 @@
-name: Harden retry fail-closed shell semantics (#2164)
+name: Start hardened retirement supervisor (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,49 +8,21 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  harden:
+  resume:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
       - shell: bash
         run: |
           set -Eeuo pipefail
-          umask 077
           W="$HOME/.local/state/ssd4-recovery"
           K="$W/retirement-continuous"
-          Q=/mnt/immich-retirement-nfs-v3-2164/Joshan/.immich-recovery-2164/continuous
-          # Correct shell error handling before permitting automatic recovery.
-          python3 - "$K" <<'PY'
-          from pathlib import Path
-          import sys
-          k=Path(sys.argv[1]);p=k/'supervisor.sh';s=p.read_text()
-          a=s.index('recover_unpublished(){\n');b=s.index('\n}\n# Bounded',a)
-          body=s[a+len('recover_unpublished(){\n'):b]
-          body=body.replace('  local ID\n','')
-          prefix='#!/bin/bash\nset -Eeuo pipefail\numask 077\nW="$HOME/.local/state/ssd4-recovery"\nK="$W/retirement-continuous"\nQ=/mnt/immich-retirement-nfs-v3-2164/Joshan/.immich-recovery-2164/continuous\n'
-          (k/'recover-unpublished.sh').write_text(prefix+body+'\n')
-          s=s[:a]+'recover_unpublished(){ bash "$K/recover-unpublished.sh"; }'+s[b+2:]
-          p.with_suffix('.new').write_text(s)
-          p.with_suffix('.new').replace(p)
-          PY
-          bash -n "$K/supervisor.sh"
+          test -s "$K/recover-unpublished.sh"
           bash -n "$K/recover-unpublished.sh"
-          # Freeze the exact service briefly to prevent a race with publication.
-          sudo -n systemctl freeze immich-retirement-continuous-2164
-          trap 'sudo -n systemctl thaw immich-retirement-continuous-2164 || true' EXIT
-          python3 - "$K" "$Q" <<'PY'
-          import pathlib,sys,json,base64,time
-          k,q=map(pathlib.Path,sys.argv[1:])
-          bid=(k/'inflight').read_text().strip()
-          r=json.loads(base64.b64decode(json.loads((q/'request.json').read_text())['payload']))
-          a=json.loads((q/'ack.json').read_text())
-          assert r['batch_id']==a['batch_id'] and a['batch_id']!=bid and a['state']=='COMPLETE' and a['quarantine_retained']==0 and a['expired']==0
-          print('FROZEN_PREPUBLICATION_SAFE',bid)
-          PY
-          sudo -n systemctl kill --kill-whom=all --signal=SIGKILL immich-retirement-continuous-2164
-          sudo -n systemctl thaw immich-retirement-continuous-2164
-          trap - EXIT
-          sudo -n systemctl stop immich-retirement-continuous-2164
+          bash -n "$K/supervisor.sh"
+          test "$(systemctl show immich-retirement-continuous-2164 -p ActiveState --value)" != active
+          test "$(cat "$K/inflight")" = 5f09037d8a3f7bdd
+          sudo -n systemctl stop immich-retirement-continuous-2164 || true
           sudo -n systemctl reset-failed immich-retirement-continuous-2164 || true
           sleep 2
           sudo -n systemd-run --unit=immich-retirement-continuous-2164 --uid="$(id -u)" --gid="$(id -g)" --setenv=HOME="$HOME" --property=Nice=15 --property=IOSchedulingClass=idle /bin/bash "$K/supervisor.sh"
