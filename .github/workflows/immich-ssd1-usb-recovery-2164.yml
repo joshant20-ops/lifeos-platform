@@ -1,4 +1,4 @@
-name: Update continuous Immich status monitor (#2164)
+name: Diagnose stalled continuous retirement (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,101 +8,29 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  monitor:
+  diagnose:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
       - shell: bash
         run: |
           set -Eeuo pipefail
-          umask 077
           W="$HOME/.local/state/ssd4-recovery"
-          test -d "$W/retirement-continuous"
-          P="$W/immich-transfer-status.py"
-          test -f "$P"
-          if test ! -e "$P.pre-continuous"; then cp -p "$P" "$P.pre-continuous"; fi
-          cat > "$P.tmp" <<'PY'
-          #!/usr/bin/env python3
-          """Live view of continuous retirement; no old transfer jobs."""
-          import datetime as dt, json, pathlib, subprocess, re, time
-          W=pathlib.Path.home()/'.local/state/ssd4-recovery/retirement-continuous'
-          Q=pathlib.Path('/mnt/synology/Joshan/.immich-recovery-2164/continuous')
-          def command(args, timeout=4):
-              try:
-                  r=subprocess.run(args,capture_output=True,text=True,timeout=timeout)
-                  return r.stdout.strip() if r.returncode==0 else None
-              except (OSError,subprocess.TimeoutExpired):return None
-          def read(p):
-              return command(['cat',str(p)])
-          def get(p):
-              try:return json.loads(read(p) or '')
-              except (ValueError,TypeError):return None
-          def fmt(n):
-              for u in ('B','KiB','MiB','GiB','TiB'):
-                  if n<1024 or u=='TiB':return f'{n:.2f} {u}'
-                  n/=1024
-          def age(t):
-              sec=max(0,int(time.time()-t))
-              return f'{sec//60}m {sec%60:02d}s'
-          def receipt(a):
-              try:
-                  return a['state']=='COMPLETE' and a['quarantine_retained']==0 and a['expired']==0 and isinstance(a['batch_id'],str) and type(a['removed']) is int and type(a['bytes']) is int and type(a['skipped']) is int and min(a['removed'],a['bytes'],a['skipped'])>=0
-              except (TypeError,KeyError):return False
-          print(dt.datetime.now().astimezone().strftime('%a %d %b %H:%M:%S %Z %Y'))
-          print('===== IMMICH / SYNOLOGY RETIREMENT =====')
-          s=command(['systemctl','show','immich-retirement-continuous-2164.service','-p','ActiveState','-p','SubState','-p','Result'])
-          print(s or 'Pi5 service: unavailable')
-          status=read(W/'status')
-          if status:
-              stamp,_,message=status.partition(' ')
-              try:elapsed=age(dt.datetime.fromisoformat(stamp).timestamp())
-              except ValueError:elapsed='unknown'
-              print('Phase: '+message)
-              print('Phase age: '+elapsed)
-          else:print('Phase: no status available')
-          ready=get(Q/'ready.json')
-          if ready:
-              try:
-                  beat=int(ready['time']);rstate=ready['state']
-                  print('Synology worker: '+rstate+(' (heartbeat stale)' if time.time()-beat>60 else '')+' / '+age(beat)+' ago')
-              except (ValueError,TypeError,KeyError):print('Synology worker: unreadable heartbeat')
-          else:print('Synology worker: not reporting')
-          rows={};bad=0
-          for line in (read(W/'receipts.jsonl') or '').splitlines():
-              try:
-                  a=json.loads(line)
-                  if receipt(a):rows[a['batch_id']]=a
-                  else:bad+=1
-              except ValueError:bad+=1
-          ack=get(Q/'ack.json')
-          # A receipt may arrive before the controller writes it to the local ledger.
-          if receipt(ack):rows[ack['batch_id']]=ack
-          print()
-          print('===== CONFIRMED SOURCE DELETIONS =====')
-          print(f'Continuous batches completed: {len(rows):,}')
-          print(f'Files removed: {sum(a["removed"] for a in rows.values()):,}')
-          print(f'Logical media removed: {fmt(sum(a["bytes"] for a in rows.values()))}')
-          print(f'Files skipped: {sum(a["skipped"] for a in rows.values()):,}')
-          if bad:print(f'Warning: {bad} unreadable receipt(s)')
-          if rows:
-              a=max(rows.values(),key=lambda x:x.get('time',0))
-              print(f'Last receipt: {a["removed"]:,} removed, {a["skipped"]:,} skipped, {fmt(a["bytes"])}')
-              t=a.get('time',0)
-              if t:print('Last receipt age: '+age(t))
-          if ack and not receipt(ack):print('Latest NAS response: '+str(ack.get('state','UNKNOWN')))
-          if status and 'AWAITING NAS APPLY' in status:
-              m=re.search(r'\(([0-9]+) files\)',status)
-              if m:print('Current batch verified: '+m.group(1)+' files')
-          print('Batch limit: 100 images / 1 GiB')
-          print('Remaining total / ETA: not measured')
-          print()
-          print('===== SYNOLOGY CAPACITY =====')
-          print(command(['df','-h','/mnt/synology']) or 'Capacity temporarily unavailable')
-          print('Source bytes removed may differ from free space (snapshots / recycle bin).')
-          
+          Q=/mnt/synology/Joshan/.immich-recovery-2164/continuous
+          python3 "$W/immich-transfer-status.py"
+          echo '=== CONTROLLER LOG (RECENT) ==='
+          sudo -n journalctl -u immich-retirement-continuous-2164 -n 20 --no-pager | grep -E 'WAITING|VERIFYING|AWAITING|HALTED|COMPLETE|PHYSICAL_BACKUP|FRESH_JOB|CANDIDATES|tested|Traceback|Error|app.stop|app.delete' || true
+          echo '=== QUEUE SAFETY STATE ==='
+          python3 - "$W" "$Q" <<'PY'
+          from pathlib import Path
+          import json,sys
+          w,q=map(Path,sys.argv[1:])
+          k=w/'retirement-continuous'
+          print('PI_INFLIGHT', (k/'inflight').exists())
+          print('STOP_REQUEST', (q/'STOP').exists())
+          for n in ('ready.json','ack.json'):
+           try:
+            d=json.loads((q/n).read_text());print(n,{k:v for k,v in d.items() if k in ('state','batch_id','time','removed','skipped','bytes','quarantine_retained','expired','reason')})
+           except Exception as e:print(n,type(e).__name__)
           PY
-          python3 -m py_compile "$P.tmp"
-          chmod 700 "$P.tmp"
-          mv "$P.tmp" "$P"
-          python3 "$P"
           
