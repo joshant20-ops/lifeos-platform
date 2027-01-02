@@ -1,4 +1,4 @@
-name: Check safe reuse of existing SMB mount capability (#2164)
+name: Reuse existing authorized read-only SMB connection on Tower (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,27 +8,53 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  inspect:
+  mount:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
-    timeout-minutes: 2
+    timeout-minutes: 3
     steps:
       - shell: bash
         run: |
-          set -eu
+          set -euo pipefail
           ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 joshan@192.168.0.201 'sudo -n bash -s' <<'SH'
-          set -eu
-          test "$(qm status 101)" = "status: stopped"
-          echo VM101_DISK_MAPPING
-          qm config 101 | grep -E '^(scsi0|sata0|virtio0|boot|agent):'
-          echo HOST_TOOLS
-          for x in mount.cifs smbclient qemu-nbd qemu-img; do command -v "$x" || true; done
-          echo PACKAGE
-          apt-cache policy cifs-utils | head -8
-          echo BACKUP
-          mountpoint -q /mnt/immich-backup && test -f /mnt/immich-backup/Immich-VM-Recovery-20261229-053852/101/vm-101-disk-1.qcow2 && echo VERIFIED_BACKUP_PATH_PRESENT || true
-          echo AVAILABLE
-          df -h /
-          pvesm status
-          echo NBD_ACTIVE
-          for f in /sys/class/block/nbd*/pid; do test ! -e "$f" || { printf '%s ' "$f"; cat "$f"; }; done
+          set -euo pipefail
+          umask 077
+          test "$(hostname -s)" = TowerPC
+          test "$(qm status 101)" = 'status: stopped'
+          I=/mnt/immich-backup/Immich-VM-Recovery-20261229-053852/101/vm-101-disk-1.qcow2
+          N=/dev/nbd15
+          R=/mnt/immich-smb-config-ro-2164
+          S=/mnt/immich-shared-smb-ro-2164
+          test -f "$I"
+          mountpoint -q /mnt/immich-backup
+          test "$(cat /sys/class/block/nbd15/size)" = 0
+          test ! -e /sys/class/block/nbd15/pid
+          install -d -m 0700 "$R" "$S"
+          ! mountpoint -q "$R"
+          ! mountpoint -q "$S"
+          connected=0
+          cleanup() {
+            if mountpoint -q "$R"; then umount "$R"; fi
+            if test "$connected" = 1; then qemu-nbd --disconnect "$N" >/dev/null; fi
+          }
+          trap cleanup EXIT
+          qemu-nbd --read-only --format=qcow2 --connect="$N" "$I"
+          connected=1
+          udevadm settle
+          test "$(blockdev --getro "$N")" = 1
+          test "$(lsblk -dn -o FSTYPE "${N}p2")" = ext4
+          test "$(blockdev --getro "${N}p2")" = 1
+          mount -t ext4 -o ro,noload "${N}p2" "$R"
+          C="$R/root/.smbcredentials_synology"
+          test -f "$C"
+          test "$(realpath "$C")" = "$C"
+          test "$(stat -c %u "$C")" = 0
+          mode=$(stat -c %a "$C")
+          test "$((8#$mode & 077))" = 0
+          # Use existing authorized mount configuration in place; no secret readout or copy.
+          mount -t cifs //192.168.0.202/photo "$S" -o "ro,credentials=$C,vers=3.0,sec=ntlmssp,nosuid,nodev,noexec"
+          test "$(findmnt -n -t cifs -o SOURCE -M "$S")" = //192.168.0.202/photo
+          findmnt -n -o OPTIONS -M "$S" | grep -Eq '(^|,)ro(,|$)'
+          test -d "$S"
+          echo SHARED_SMB_READ_ONLY_READY
+          df -B1 --output=avail "$S"
           SH
