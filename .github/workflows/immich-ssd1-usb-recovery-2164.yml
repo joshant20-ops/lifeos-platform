@@ -1,4 +1,4 @@
-name: Diagnose second retirement halt (#2164)
+name: Test NFSv3 queue coherence (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,32 +8,29 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  diagnose:
+  test:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 3
     steps:
       - shell: bash
         run: |
           set -Eeuo pipefail
-          W="$HOME/.local/state/ssd4-recovery"
-          K="$W/retirement-continuous"
-          Q=/mnt/immich-retirement-nfs-2164/Joshan/.immich-recovery-2164/continuous
-          python3 "$W/immich-transfer-status.py"
-          echo '=== JOURNAL ==='
-          sudo -n journalctl -u immich-retirement-continuous-2164 -n 45 --no-pager | grep -E 'WAITING|VERIFYING|AWAITING|HALTED|COMPLETE|PHYSICAL_BACKUP|FRESH_JOB|CANDIDATES|tested|Traceback|Error|app.stop|app.delete|failed|Failure|assert|code=|status=' || true
-          echo '=== MOUNT ==='
-          findmnt -n -o SOURCE,FSTYPE,OPTIONS -M /mnt/immich-retirement-nfs-2164
-          python3 - "$K" "$Q" <<'PY'
+          Q=/mnt/immich-retirement-nfs-v3-test-2164
+          sudo -n mkdir -p "$Q"
+          test ! "$(findmnt -n -M "$Q" || true)"
+          sudo -n timeout 20 mount -t nfs -o ro,vers=3,nosharecache,actimeo=0,lookupcache=none,proto=tcp 192.168.0.202:/volume1/homes "$Q"
+          trap 'sudo -n umount "$Q"' EXIT
+          findmnt -n -o SOURCE,FSTYPE,OPTIONS -M "$Q"
+          python3 - "$Q" <<'PY'
           import pathlib,sys,time,json
-          k,q=map(pathlib.Path,sys.argv[1:])
-          print('PI_INFLIGHT', (k/'inflight').read_text().strip() if (k/'inflight').exists() else 'none')
-          for n in ['ready.json','ack.json']:
-           try:
-            p=q/n;d=json.loads(p.read_text());print(n,{k:v for k,v in d.items() if k in ('state','batch_id','time','removed','skipped','bytes','quarantine_retained','expired','reason')},'inode',p.stat().st_ino)
-           except Exception as e:print(n,type(e).__name__)
-          try:
-           import base64
-           d=json.loads(base64.b64decode(json.loads((q/'request.json').read_text())['payload']));print('REQUEST_ID',d['batch_id'],'PROOF_AGE',int(time.time()-d['verified_at']))
-          except Exception as e:print('REQUEST',type(e).__name__)
+          p=pathlib.Path(sys.argv[1])/'Joshan/.immich-recovery-2164/continuous/ready.json'
+          seen=set()
+          for _ in range(5):
+           d=json.loads(p.read_text())
+           age=round(time.time()-d['time']);print('V3',d['state'],'AGE',age,'INODE',p.stat().st_ino,flush=True)
+           assert d['state']=='READY' and 0<=age<30
+           seen.add(d['time']);time.sleep(11)
+          assert len(seen)>=4
+          print('V3_HEARTBEAT_ADVANCE_VERIFIED')
           PY
           
