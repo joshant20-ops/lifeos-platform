@@ -1,4 +1,4 @@
-name: Check whether terminal monitor tracks new migration queues (#2164)
+name: Install live migration terminal monitor (#2164)
 on:
   push:
     branches: [diag/immich-ssd4-readonly-2164]
@@ -8,45 +8,137 @@ concurrency:
   group: lifeos-pi5-control
   cancel-in-progress: false
 jobs:
-  inspect:
+  monitor:
     runs-on: [self-hosted, linux, ARM64, lifeos-pi5]
     timeout-minutes: 2
     steps:
       - shell: bash
         run: |
-          set -eu
+          set -euo pipefail
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
           W="$HOME/.local/state/ssd4-recovery"
-          python3 - "$W" <<'PY'
-          import pathlib,sys,re
-          w=pathlib.Path(sys.argv[1])
-          s=(w/'immich-transfer-status.py').read_text()
-          for name in ['immich-synology-homes-refresh-2164','homes-refresh-2164.log','immich-shared-smb-2164','shared-smb-2164','immich-synology-homes-v5']:
-              print('MONITOR_REFERENCES',name,name in s)
-          p=w/'homes-refresh-2164.log'
-          if p.exists():
-              print('HOME_LOG_BYTES',p.stat().st_size)
-              with p.open('rb') as f:
-                  f.seek(max(0,p.stat().st_size-262144))
-                  s=f.read().decode(errors='replace')
-              for m in re.findall(r'HOME_MEDIA_(?:COPY_STARTED|CHECKSUM_VERIFIED|FINISHED|COPY_FAILED|VERIFICATION_FAILED) [^\r\n]+',s)[-8:]:
-                  if '/' not in m:print(m)
-              m=re.findall(r'([\d,.]+[KMGTP]?)\s+(\d+)%\s+([\d.]+[kKMGT]?B/s)\s+([\d:]+)',s)
-              if m:print('LAST_PROGRESS',*m[-1])
+          umask 077
+          cat > "$W/immich-transfer-status.new.py" <<'PY'
+          #!/usr/bin/env python3
+          import datetime, json, os, pathlib, re, subprocess, sys, time
+          TOWER = '--tower' in sys.argv
+          W = pathlib.Path('/var/lib/immich-recovery/shared-smb-2164') if TOWER else pathlib.Path.home()/'.local/state/ssd4-recovery'
+          UNIT = 'immich-shared-smb-2164' if TOWER else 'immich-synology-homes-refresh-2164'
+          LOG = W/('copy.log' if TOWER else 'homes-refresh-2164.log')
+          CACHE = W/'monitor-io-2164.json'
+          def cmd(args, timeout=3):
+              try:
+                  return subprocess.check_output(args, text=True, stderr=subprocess.DEVNULL, timeout=timeout)
+              except (OSError, subprocess.SubprocessError):
+                  return ''
+          def size(s):
+              m=re.fullmatch(r'([\d,.]+)([KMGTP]?)',s)
+              if not m:return 0
+              return float(m[1].replace(',',''))*1000**(' KMGTP'.index(m[2] or ' '))
+          def tail(p):
+              try:
+                  with p.open('rb') as f:
+                      f.seek(max(0,p.stat().st_size-1048576))
+                      return f.read().decode(errors='replace')
+              except OSError:return ''
+          def props():
+              a=['systemctl']+([] if TOWER else ['--user'])+['show',UNIT,'-p','SubState','-p','Result','-p','ControlGroup']
+              return dict(l.split('=',1) for l in cmd(a).splitlines() if '=' in l)
+          def pstats(cg):
+              result={}
+              if not cg:return result
+              for f in (pathlib.Path('/sys/fs/cgroup')/cg.lstrip('/')).rglob('cgroup.procs'):
+                  try: pids=f.read_text().split()
+                  except OSError:continue
+                  for pid in pids:
+                      p=pathlib.Path('/proc')/pid
+                      try:
+                          a=(p/'cmdline').read_bytes().split(b'\0')
+                          comm=(p/'comm').read_text().strip()
+                          if comm=='rsync':
+                              phase='verify' if b'-rcnm' in a else 'copy'
+                          elif any(b'media-clean-list.py' in x for x in a):phase='scan'
+                          elif any(b'filter-network-list.py' in x for x in a):phase='filter'
+                          else:continue
+                          try:s=(p/'io').read_text()
+                          except OSError:s=cmd(['sudo','-n','cat',str(p/'io')],1)
+                          m=re.search(r'^rchar:\s*(\d+)',s,re.M)
+                          result[pid]={'phase':phase,'rchar':int(m[1]) if m else None}
+                      except OSError:continue
+              return result
+          def read_rate(items, phase):
+              now=time.time()
+              try:old=json.loads(CACHE.read_text())
+              except (OSError,ValueError):old={}
+              curr={pid:v['rchar'] for pid,v in items.items() if v['phase']==phase and v['rchar'] is not None}
+              try:
+                  tmp=CACHE.with_suffix('.tmp')
+                  tmp.write_text(json.dumps({'time':now,'phase':phase,'pids':curr}))
+                  tmp.chmod(0o600);tmp.replace(CACHE)
+              except OSError:pass
+              prev=old.get('pids',{})
+              dt=now-old.get('time',0)
+              rate=None
+              if old.get('phase')==phase and curr and set(curr)==set(prev) and 1<=dt<=90:
+                  delta=sum(curr[p]-prev[p] for p in curr)
+                  if delta>=0:rate=delta/dt
+              return sum(curr.values()) if curr else None,rate
+          def monitor():
+              p=props(); state=p.get('SubState','unknown'); res=p.get('Result','unknown')
+              s=tail(LOG); a=pstats(p.get('ControlGroup',''))
+              phase='unknown'; who=''
+              if TOWER:
+                  try:phase=(W/'phase.txt').read_text().split()[0]
+                  except (OSError,IndexError):pass
+              else:
+                  starts=list(re.finditer(r'HOME_MEDIA_COPY_STARTED (Joshan|Preanka|Bharat|Arpana|admin)\b',s))
+                  verified=re.findall(r'HOME_MEDIA_CHECKSUM_VERIFIED (Joshan|Preanka|Bharat|Arpana|admin)\b',s)
+                  who=starts[-1][1] if starts else ''
+                  if starts:s=s[starts[-1].start():]
+                  print('Verified accounts this run:',len(set(verified)),'/ 5')
+                  phase='CHECKSUM_VERIFICATION' if any(x['phase']=='verify' for x in a.values()) else 'COPYING' if any(x['phase']=='copy' for x in a.values()) else 'INVENTORY' if any(x['phase'] in ('scan','filter') for x in a.values()) else 'WAITING/TRANSITION'
+              print('State:',state,'| Result:',res)
+              print('Phase:',phase.replace('_',' '),('('+who+')' if who and phase!='INVENTORY' else ''))
+              if state!='running':
+                  if state=='exited' and res=='success':print('Completed successfully')
+                  return
+              total=re.findall(r'Total file size:\s*([\d,.]+[KMGTP]?)\s+bytes',s)
+              copied=re.findall(r'Total transferred file size:\s*([\d,.]+[KMGTP]?)\s+bytes',s)
+              if total:print('Scope size:',total[-1]+'B')
+              if copied:print('New data copied:',copied[-1]+'B')
+              if phase=='COPYING':
+                  m=list(re.finditer(r'([\d,.]+[KMGTP]?)\s+(\d+)%\s+([\d.]+[kKMGT]?B/s)\s+([\d:]+)',s))
+                  if m:
+                      q=m[-1]; pct=min(100,int(q[2])); print('[%-40s] %d%%' % ('#'*(pct*40//100),pct))
+                      print('Bytes copied:',q[1]+'B','| Speed:',q[3],'| Copy ETA:',q[4])
+                      try:print('Last log update:',int(time.time()-LOG.stat().st_mtime),'seconds ago')
+                      except OSError:pass
+                  else:print('Awaiting rsync copy statistics')
+              elif phase=='CHECKSUM_VERIFICATION':
+                  n,rate=read_rate(a,'verify')
+                  if n is not None:print('Checksum process reads: %.1f GiB'%(n/2**30))
+                  if rate is not None:print('Checksum read activity: %.1f MiB/s'%(rate/2**20))
+                  else:print('Checksum read rate: awaiting two samples / unavailable')
+                  print('Copy ETA: finished; checksum ETA not reported by rsync')
+              elif phase=='INVENTORY':print('Scanning eligible files; transfer percentage not yet available')
+          if __name__=='__main__':
+              os.umask(0o077)
+              if TOWER:monitor()
+              else:
+                  print(datetime.datetime.now().astimezone().strftime('%a %d %b %H:%M:%S %Z %Y'))
+                  print('===== PERSONAL MEDIA — PI5 =====');monitor()
+                  print('\n===== SHARED MEDIA — TOWER =====')
+                  out=cmd(['ssh','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ConnectTimeout=4','joshan@192.168.0.201','sudo -n /usr/bin/python3 /var/lib/immich-recovery/shared-smb-2164/monitor.py --tower'],8)
+                  print(out.rstrip() or 'Shared status unavailable (SSH timeout or permission error)')
+                  print('\nNo source deletion by either copy job.')
+          
           PY
-          systemctl --user show immich-synology-homes-refresh-2164 -p SubState -p Result -p MainPID
-          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 joshan@192.168.0.201 'sudo -n bash -s' <<'SH'
-          set -eu
-          systemctl show immich-shared-smb-2164 -p SubState -p Result -p MainPID
-          W=/var/lib/immich-recovery/shared-smb-2164
-          cat "$W/phase.txt"
-          python3 - "$W" <<'PY'
-          import pathlib,sys,re
-          p=pathlib.Path(sys.argv[1])/'copy.log'
-          with p.open('rb') as f:
-              f.seek(max(0,p.stat().st_size-262144))
-              s=f.read().decode(errors='replace')
-          m=re.findall(r'([\d,.]+[KMGTP]?)\s+(\d+)%\s+([\d.]+[kKMGT]?B/s)\s+([\d:]+)',s)
-          if m:print('LAST_PROGRESS',*m[-1])
-          PY
-          SH
+          python3 -m py_compile "$W/immich-transfer-status.new.py"
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@192.168.0.201 'sudo -n tee /var/lib/immich-recovery/shared-smb-2164/monitor.py >/dev/null' < "$W/immich-transfer-status.new.py"
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes joshan@192.168.0.201 'sudo -n chmod 700 /var/lib/immich-recovery/shared-smb-2164/monitor.py; sudo -n /usr/bin/python3 -m py_compile /var/lib/immich-recovery/shared-smb-2164/monitor.py'
+          cp -n "$W/immich-transfer-status.py" "$W/immich-transfer-status.pre-smb-2164.py"
+          chmod 700 "$W/immich-transfer-status.new.py"
+          mv "$W/immich-transfer-status.new.py" "$W/immich-transfer-status.py"
+          python3 "$W/immich-transfer-status.py"
+          sleep 10
+          python3 "$W/immich-transfer-status.py"
